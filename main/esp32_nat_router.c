@@ -76,11 +76,18 @@
 #include "netflow.h"
 #include "led_strip_status.h"
 #include "eth_sta_l2_gateway.h"
+#include "eth_espnow_l2_tunnel.h"
 #ifdef CONFIG_MDNS_ENABLED
 #include "mdns.h"
 #endif
 #ifdef CONFIG_MQTT_HOMEASSISTANT
 #include "mqtt_ha.h"
+#endif
+
+#if CONFIG_STA_ETH_L2_GATEWAY || CONFIG_ESPNOW_L2_TUNNEL
+#define CONFIG_LAYER2_MODE 1
+#else
+#define CONFIG_LAYER2_MODE 0
 #endif
 
 // Byte counting variables
@@ -402,6 +409,7 @@ void * led_status_thread(void * p)
 
 /* Event handlers */
 
+#if !CONFIG_ESPNOW_L2_TUNNEL
 static void sta_connect(void)
 {
     esp_wifi_connect();
@@ -412,6 +420,7 @@ static void sta_reconnect(void)
     ESP_LOGI(TAG, "attempting STA reconnect");
     sta_connect();
 }
+#endif
 
 static void wifi_event_handler(void* arg, esp_event_base_t event_base,
                                 int32_t event_id, void* event_data)
@@ -420,10 +429,15 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
     {
+#if !CONFIG_ESPNOW_L2_TUNNEL
         sta_connect();
+#endif
     }
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
     {
+#if CONFIG_ESPNOW_L2_TUNNEL
+        ESP_LOGD(TAG, "Ignoring STA disconnect while ESP-NOW tunnel is active");
+#else
         ESP_LOGI(TAG,"disconnected - retry to connect to the AP");
 #if CONFIG_STA_ETH_L2_GATEWAY
         esp_err_t bridge_err = eth_sta_l2_gateway_set_wifi_link(false);
@@ -442,6 +456,7 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
             sta_reconnect();
         }
         xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
+#endif
     }
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED)
     {
@@ -520,20 +535,36 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 static void eth_downlink_event_handler(void* arg, esp_event_base_t event_base,
                                         int32_t event_id, void* event_data)
 {
-#if CONFIG_STA_ETH_L2_GATEWAY
+#if CONFIG_LAYER2_MODE
     (void)arg;
     (void)event_data;
     if (event_base != ETH_EVENT) {
         return;
     }
     if (event_id == ETHERNET_EVENT_CONNECTED) {
+#if CONFIG_ESPNOW_L2_TUNNEL
+        ESP_LOGI(TAG, "ESP-NOW Layer 2 tunnel: Ethernet link up");
+#else
         ESP_LOGI(TAG, "Ethernet Layer 2 gateway: link up");
+#endif
         eth_link_up = true;
+#if CONFIG_STA_ETH_L2_GATEWAY
         eth_sta_l2_gateway_set_ethernet_link(true);
+#else
+        eth_espnow_l2_tunnel_set_ethernet_link(true);
+#endif
     } else if (event_id == ETHERNET_EVENT_DISCONNECTED) {
+#if CONFIG_ESPNOW_L2_TUNNEL
+        ESP_LOGI(TAG, "ESP-NOW Layer 2 tunnel: Ethernet link down");
+#else
         ESP_LOGI(TAG, "Ethernet Layer 2 gateway: link down");
+#endif
         eth_link_up = false;
+#if CONFIG_STA_ETH_L2_GATEWAY
         eth_sta_l2_gateway_set_ethernet_link(false);
+#else
+        eth_espnow_l2_tunnel_set_ethernet_link(false);
+#endif
     }
 #else
     if (event_base == ETH_EVENT) {
@@ -575,7 +606,7 @@ static void eth_downlink_event_handler(void* arg, esp_event_base_t event_base,
 
 void router_init(const uint8_t* mac, const char* ssid, const char* ent_username, const char* ent_identity, const char* passwd, const char* static_ip, const char* subnet_mask, const char* gateway_addr, const char* ap_ip)
 {
-#if CONFIG_STA_ETH_L2_GATEWAY
+#if CONFIG_LAYER2_MODE
     (void)static_ip;
     (void)subnet_mask;
     (void)gateway_addr;
@@ -671,6 +702,8 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
     config.check_link_period_ms = 1000;  // poll every 1s; debounce=4 → 4s to confirm link-down
 #if CONFIG_STA_ETH_L2_GATEWAY
     config.stack_input = eth_sta_l2_gateway_eth_input;
+#elif CONFIG_ESPNOW_L2_TUNNEL
+    config.stack_input = eth_espnow_l2_tunnel_eth_input;
 #endif
     ESP_ERROR_CHECK(esp_eth_driver_install(&config, &eth_handle));
 
@@ -686,11 +719,17 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
     }
 #endif
 
+#if CONFIG_LAYER2_MODE
 #if CONFIG_STA_ETH_L2_GATEWAY
     ESP_ERROR_CHECK(eth_sta_l2_gateway_init(eth_handle));
+#endif
     ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID,
                                                &eth_downlink_event_handler, NULL));
+#if CONFIG_STA_ETH_L2_GATEWAY
     ESP_LOGI(TAG, "Layer 2 gateway enabled; Ethernet source MAC will be cloned to Wi-Fi STA");
+#else
+    ESP_LOGI(TAG, "ESP-NOW Layer 2 tunnel enabled");
+#endif
 #else
     // Configure Ethernet netif. Default: static IP (and optionally DHCP server).
     // Special "Ethernet uplink" mode (eth_dhcpc_enabled): DHCP client, no server,
@@ -762,7 +801,7 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
 #endif
 
     // --- WiFi STA uplink ---
-#if CONFIG_STA_ETH_L2_GATEWAY
+#if CONFIG_LAYER2_MODE
     wifiSTA = NULL;
 #else
     wifiSTA = esp_netif_create_default_wifi_sta();
@@ -808,12 +847,11 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
     /* ESP WIFI CONFIG */
+#if !CONFIG_ESPNOW_L2_TUNNEL
     wifi_config_t wifi_config = { 0 };
-
-    // WiFi STA only mode (no AP)
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
     if (strlen(ssid) > 0) {
         strlcpy((char*)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid));
@@ -860,28 +898,41 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
 #endif
         }
     }
+#else
+    (void)mac;
+    (void)ssid;
+    (void)ent_username;
+    (void)ent_identity;
+    (void)passwd;
+#endif
 
     ESP_ERROR_CHECK(esp_wifi_start());
-#if CONFIG_STA_ETH_L2_GATEWAY || defined(CONFIG_ETH_DOWNLINK_W5500)
+#if CONFIG_LAYER2_MODE || defined(CONFIG_ETH_DOWNLINK_W5500)
     // Reduce bridge TX latency; also needed on the single-core C3.
     esp_wifi_set_ps(WIFI_PS_NONE);
 #endif
+#if CONFIG_ESPNOW_L2_TUNNEL
+    ESP_ERROR_CHECK(eth_espnow_l2_tunnel_init(eth_handle));
+#endif
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
+#if CONFIG_ESPNOW_L2_TUNNEL
+    ESP_LOGI(TAG, "ESP-NOW v2 Layer 2 tunnel initialized; no Wi-Fi AP connection is used");
+#elif CONFIG_STA_ETH_L2_GATEWAY
     if (strlen(ssid) > 0) {
-#if CONFIG_STA_ETH_L2_GATEWAY
         ESP_LOGI(TAG, "Wi-Fi STA + Ethernet Layer 2 gateway initialized.");
-#else
-        ESP_LOGI(TAG, "WiFi STA uplink + Ethernet downlink initialized.");
-#endif
         ESP_LOGI(TAG, "connect to ap SSID: %s ", ssid);
     } else {
-#if CONFIG_STA_ETH_L2_GATEWAY
         ESP_LOGI(TAG, "Wi-Fi STA unconfigured; Layer 2 gateway is waiting for credentials.");
-#else
-        ESP_LOGI(TAG, "WiFi STA uplink unconfigured, Ethernet downlink active.");
-#endif
     }
+#else
+    if (strlen(ssid) > 0) {
+        ESP_LOGI(TAG, "WiFi STA uplink + Ethernet downlink initialized.");
+        ESP_LOGI(TAG, "connect to ap SSID: %s ", ssid);
+    } else {
+        ESP_LOGI(TAG, "WiFi STA uplink unconfigured, Ethernet downlink active.");
+    }
+#endif
 }
 
 uint8_t* mac = NULL;
@@ -1171,7 +1222,7 @@ void app_main(void)
     pthread_t t1;
     pthread_create(&t1, NULL, led_status_thread, NULL);
 
-#if !CONFIG_STA_ETH_L2_GATEWAY
+#if !CONFIG_LAYER2_MODE
     if (eth_nat_enabled) {
         ip_napt_enable(my_ap_ip, 1);
         ESP_LOGI(TAG, "NAT is enabled");
@@ -1236,12 +1287,14 @@ void app_main(void)
     register_system();
 #if CONFIG_STA_ETH_L2_GATEWAY
     register_sta_l2_gateway();
+#elif CONFIG_ESPNOW_L2_TUNNEL
+    // The tunnel is configured at build time; only system commands are exposed.
 #else
     register_router();
 #endif
 
 #ifdef CONFIG_MQTT_HOMEASSISTANT
-#if !CONFIG_STA_ETH_L2_GATEWAY
+#if !CONFIG_LAYER2_MODE
     mqtt_ha_init();
 #endif
 #endif
@@ -1252,7 +1305,10 @@ void app_main(void)
     const char* prompt = LOG_COLOR_I "esp32> " LOG_RESET_COLOR;
 
     printf("\n"
-#if CONFIG_STA_ETH_L2_GATEWAY
+#if CONFIG_ESPNOW_L2_TUNNEL
+           "ESP32 ESP-NOW v2 Ethernet Layer 2 tunnel\n"
+           "Raw Ethernet frames are tunneled; no routing or NAT is active.\n"
+#elif CONFIG_STA_ETH_L2_GATEWAY
            "ESP32 Wi-Fi STA to Ethernet Layer 2 gateway\n"
            "Frames are bridged transparently; no routing or NAT is active.\n"
 #else
@@ -1263,6 +1319,7 @@ void app_main(void)
            "Use UP/DOWN arrows to navigate through command history.\n"
            "Press TAB when typing command name to auto-complete.\n");
 
+#if !CONFIG_ESPNOW_L2_TUNNEL
     if (strlen(ssid) == 0) {
          printf("\n"
                "Unconfigured WiFi\n"
@@ -1272,6 +1329,7 @@ void app_main(void)
                "Configure using 'set_sta' and restart.\n");
 #endif
     }
+#endif
 
     /* Figure out if the terminal supports escape sequences */
     int probe_status = linenoiseProbe();

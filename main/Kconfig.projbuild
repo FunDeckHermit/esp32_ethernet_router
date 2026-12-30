@@ -27,6 +27,26 @@ menu "Ethernet Downlink"
             one downstream MAC is supported. Configure the Wi-Fi credentials using
             the serial console's set_sta command.
 
+    config ESPNOW_L2_TUNNEL
+        bool "ESP-NOW v2 Ethernet Layer 2 tunnel"
+        default n
+        depends on !STA_ETH_L2_GATEWAY
+        help
+            Tunnel complete Ethernet frames between two devices using ESP-NOW v2.
+            Both devices must use the same channel and configure the other device's
+            Wi-Fi MAC address, or leave the peer MAC as broadcast.
+
+    config ESPNOW_L2_CHANNEL
+        int "ESP-NOW channel"
+        default 1
+        range 1 13
+        depends on ESPNOW_L2_TUNNEL
+
+    config ESPNOW_L2_PEER_MAC
+        string "ESP-NOW peer Wi-Fi MAC address (broadcast by default)"
+        default "ff:ff:ff:ff:ff:ff"
+        depends on ESPNOW_L2_TUNNEL
+
     choice ETH_DOWNLINK_TYPE
         prompt "Ethernet downlink driver"
         default ETH_DOWNLINK_EMAC

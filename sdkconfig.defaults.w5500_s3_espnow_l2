@@ -1,0 +1,3 @@
+# Build the raw Ethernet Layer 2 tunnel over ESP-NOW v2.
+CONFIG_ESPNOW_L2_TUNNEL=y
+CONFIG_ESPNOW_L2_CHANNEL=1

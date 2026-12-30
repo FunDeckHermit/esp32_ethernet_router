@@ -16,18 +16,32 @@ The gateway forwards Ethernet frames over Wi-Fi using [David Cermak's STA MAC-cl
 
 ESP-IoT-Bridge's Station-to-Ethernet mode uses IP forwarding with DHCP/NAT, rather than this raw-frame MAC-cloning path. That does not preserve the single wired client's Layer 2 identity, so this gateway keeps the small custom forwarder instead of enabling an incompatible bridge netif.
 
+## ESP-NOW v2 Layer 2 Tunnel
+
+The alternative **Ethernet Downlink → ESP-NOW v2 Ethernet Layer 2 tunnel** mode connects the Ethernet ports of two ESP32 devices over an ESP-NOW radio link:
+
+```text
+Wired LAN/host  <---->  ESP32 + Ethernet  ~~~ ESP-NOW v2 ~~~  ESP32 + Ethernet  <---->  Wired LAN/host
+```
+
+It transports complete Ethernet frames (up to 1518 bytes), including non-IP traffic, and fragments them across ESP-NOW v2 packets as needed. ESP-NOW is a low-throughput, best-effort radio link compared with Ethernet. This mode is designed for a two-device link, not a multi-peer mesh. It does not associate with a Wi-Fi access point, clone Ethernet MAC addresses, or provide IP routing, NAT, or DHCP. The W5500's hardware limitations on reception of some non-IP multicast frames also apply.
+
+Build both devices with the same channel in `idf.py menuconfig`. By default, the peer MAC is broadcast (`ff:ff:ff:ff:ff:ff`), which allows the same firmware image on both devices but accepts traffic from any ESP-NOW sender on that channel. For a dedicated unicast link, set each device's peer MAC to the other device's Wi-Fi MAC; the boot log prints the local MAC. This firmware does not configure ESP-NOW encryption, and unicast MAC filtering is not authentication; do not use the tunnel on an untrusted or sensitive network. Both devices must support ESP-NOW v2 and use the same channel.
+
 ### Prebuilt ESP32-S3 firmware
 
-The release pipeline builds this gateway mode for ESP32-S3 + W5500 with ESP-IDF `v6.2-beta1` (the latest published 6.2 prerelease; the latest stable is 6.1.1) whenever a GitHub release is published. Download the [latest merged flash image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin) and its `.sha256` file. A manual workflow run also builds an artifact for pre-release testing. The image includes the bootloader, partition table, OTA data, and application:
+The release pipeline builds both ESP32-S3 + W5500 Layer 2 modes with ESP-IDF `v6.2-beta1` (the latest published 6.2 prerelease; the latest stable is 6.1.1) whenever a GitHub release is published. Download the [STA-to-Ethernet gateway image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin) or the [ESP-NOW v2 tunnel image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-esp32s3.bin), along with its `.sha256` file. A manual workflow run also builds both images as an artifact for pre-release testing. Each image includes the bootloader, partition table, OTA data, and application:
 
 ```bash
 sha256sum -c esp32-ethernet-l2-gateway-esp32s3.bin.sha256
 python -m esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 esp32-ethernet-l2-gateway-esp32s3.bin
 ```
 
-The full flash image overwrites NVS, so it is intended for initial provisioning and Wi-Fi credentials must be entered again after flashing. Connect to the serial console and run `set_sta <ssid> <password>`, then restart.
+Both full flash images overwrite NVS. After flashing the STA gateway image, connect to the serial console, run `set_sta <ssid> <password>`, then restart.
 
-To build the Layer 2 mode for other supported boards, enable **Ethernet Downlink → Transparent Wi-Fi STA to Ethernet Layer 2 gateway** in `idf.py menuconfig`. The normal routed/NAT firmware remains the default build.
+For the ESP-NOW tunnel image, use the same flash command with `esp32-ethernet-espnow-v2-l2-esp32s3.bin`; no Wi-Fi AP credentials are needed. Verify it with `sha256sum -c esp32-ethernet-espnow-v2-l2-esp32s3.bin.sha256`.
+
+To build a Layer 2 mode for other supported boards, enable the corresponding option under **Ethernet Downlink** in `idf.py menuconfig`. The normal routed/NAT firmware remains the default build.
 
 ## Router mode
 
@@ -55,6 +69,7 @@ Ethernet client traffic is NATed through the Wi-Fi uplink by default. NAT can be
 
 - WiFi STA uplink with automatic reconnect on disconnect
 - Optional transparent Wi-Fi STA ↔ Ethernet Layer 2 gateway mode (single downstream MAC)
+- Optional ESP-NOW v2 Ethernet ↔ Ethernet Layer 2 tunnel mode (up to 1518-byte frames)
 - WPA2-Personal and WPA2-Enterprise (PEAP, TTLS, TLS) on the uplink
 - Configurable static IP or DHCP for the WiFi uplink
 - Ethernet LAN downlink with configurable IP

@@ -44,10 +44,31 @@ jobs:
             (cd release && sha256sum esp32-ethernet-l2-gateway-esp32s3.bin \
               > esp32-ethernet-l2-gateway-esp32s3.bin.sha256)
 
+            idf.py -B build_release_s3_espnow \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_l2" \
+              set-target esp32s3
+            grep -Fxq 'CONFIG_ESPNOW_L2_TUNNEL=y' sdkconfig.release.w5500_s3_espnow
+            grep -Fxq 'CONFIG_ETH_DOWNLINK_W5500=y' sdkconfig.release.w5500_s3_espnow
+            idf.py -B build_release_s3_espnow \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_l2" \
+              build
+            esptool.py --chip esp32s3 merge_bin \
+              --flash_mode dio --flash_freq 40m --flash_size 4MB \
+              -o release/esp32-ethernet-espnow-v2-l2-esp32s3.bin \
+              0x0 build_release_s3_espnow/bootloader/bootloader.bin \
+              0x8000 build_release_s3_espnow/partition_table/partition-table.bin \
+              0xf000 build_release_s3_espnow/ota_data_initial.bin \
+              0x20000 build_release_s3_espnow/esp32_eth_router.bin
+            test -s release/esp32-ethernet-espnow-v2-l2-esp32s3.bin
+            (cd release && sha256sum esp32-ethernet-espnow-v2-l2-esp32s3.bin \
+              > esp32-ethernet-espnow-v2-l2-esp32s3.bin.sha256)
+
       - name: Upload firmware build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: esp32-ethernet-l2-gateway-esp32s3
+          name: esp32-ethernet-l2-firmware-esp32s3
           path: release/*
           if-no-files-found: error
 
@@ -60,5 +81,7 @@ jobs:
           gh release upload "$RELEASE_TAG" \
             release/esp32-ethernet-l2-gateway-esp32s3.bin \
             release/esp32-ethernet-l2-gateway-esp32s3.bin.sha256 \
+            release/esp32-ethernet-espnow-v2-l2-esp32s3.bin \
+            release/esp32-ethernet-espnow-v2-l2-esp32s3.bin.sha256 \
             --clobber \
             --repo "$GITHUB_REPOSITORY"

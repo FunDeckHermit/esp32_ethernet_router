@@ -8,6 +8,7 @@ sdkconfig.w5500_c3
 sdkconfig.w5500_s3
 sdkconfig.wt32
 sdkconfig.release.w5500_s3
+sdkconfig.release.w5500_s3_espnow
 
 # Managed components (fetched by idf component manager)
 managed_components/
