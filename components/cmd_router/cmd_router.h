@@ -16,6 +16,7 @@ extern "C" {
 #endif
 
 void register_router(void);
+void register_sta_l2_gateway(void);
 
 /**
  * @brief Send a Wake-on-LAN magic packet

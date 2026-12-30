@@ -450,6 +450,11 @@ void register_router(void)
     register_wol();
 }
 
+void register_sta_l2_gateway(void)
+{
+    register_set_sta();
+}
+
 /** Arguments used by 'set_sta' function */
 static struct {
     struct arg_str* ssid;

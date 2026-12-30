@@ -15,6 +15,14 @@ All traffic from Ethernet clients is NATed through the router's WiFi uplink addr
 
 All settings are managed through a browser-based web interface or via the serial console at 115200 bps. After boot the router is reachable by name at `http://esp32-eth-router.local` (or whatever hostname is configured) from any LAN client that supports mDNS — no need to look up the IP.
 
+## Transparent Layer 2 Gateway
+
+An alternative build mode forwards Ethernet frames directly over the Wi-Fi STA connection using [David Cermak's STA MAC-cloning technique](https://github.com/david-cermak/eth-ap-nat/tree/main/eth-sta-L2). Enable **Ethernet Downlink → Transparent Wi-Fi STA to Ethernet Layer 2 gateway** in `idf.py menuconfig`, then build and flash as usual. The normal routed/NAT firmware remains the default.
+
+This mode does not run IP routing, NAT, DHCP, the web UI, or network management services. The Ethernet client obtains its IP configuration from the upstream network. Configure Wi-Fi credentials from the serial console with `set_sta <ssid> <password>` and restart; existing credentials are reused. Only `set_sta` and system commands are exposed in the console.
+
+The first valid Ethernet source MAC is cloned to the Wi-Fi STA interface. This is necessary for standard Wi-Fi APs that do not support four-address/WDS bridging, and means only **one downstream source MAC** is supported. Connect one host, or a downstream router that NATs its clients; additional distinct source MACs are dropped. The feature works with either supported Ethernet driver (LAN8720 EMAC or W5500); the W5500's hardware limits reception of some non-IP multicast frames.
+
 ---
 
 ## Use Cases
@@ -32,6 +40,7 @@ All settings are managed through a browser-based web interface or via the serial
 ## Features
 
 - WiFi STA uplink with automatic reconnect on disconnect
+- Optional transparent Wi-Fi STA ↔ Ethernet Layer 2 gateway mode (single downstream MAC)
 - WPA2-Personal and WPA2-Enterprise (PEAP, TTLS, TLS) on the uplink
 - Configurable static IP or DHCP for the WiFi uplink
 - Ethernet LAN downlink with configurable IP

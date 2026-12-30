@@ -75,6 +75,7 @@
 #include "syslog_client.h"
 #include "netflow.h"
 #include "led_strip_status.h"
+#include "eth_sta_l2_gateway.h"
 #ifdef CONFIG_MDNS_ENABLED
 #include "mdns.h"
 #endif
@@ -424,6 +425,13 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
     {
         ESP_LOGI(TAG,"disconnected - retry to connect to the AP");
+#if CONFIG_STA_ETH_L2_GATEWAY
+        esp_err_t bridge_err = eth_sta_l2_gateway_set_wifi_link(false);
+        if (bridge_err != ESP_OK) {
+            ESP_LOGW(TAG, "Failed to unregister Layer 2 Wi-Fi receive callback: %s",
+                     esp_err_to_name(bridge_err));
+        }
+#endif
         if (vpn_connected) {
             vpn_disconnect();
         }
@@ -434,6 +442,17 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
             sta_reconnect();
         }
         xEventGroupClearBits(wifi_event_group, WIFI_CONNECTED_BIT);
+    }
+    else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED)
+    {
+#if CONFIG_STA_ETH_L2_GATEWAY
+        ap_connect = true;
+        esp_err_t bridge_err = eth_sta_l2_gateway_set_wifi_link(true);
+        if (bridge_err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed to register Layer 2 Wi-Fi receive callback: %s",
+                     esp_err_to_name(bridge_err));
+        }
+#endif
     }
     else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_SCAN_DONE)
     {
@@ -501,6 +520,22 @@ static void wifi_event_handler(void* arg, esp_event_base_t event_base,
 static void eth_downlink_event_handler(void* arg, esp_event_base_t event_base,
                                         int32_t event_id, void* event_data)
 {
+#if CONFIG_STA_ETH_L2_GATEWAY
+    (void)arg;
+    (void)event_data;
+    if (event_base != ETH_EVENT) {
+        return;
+    }
+    if (event_id == ETHERNET_EVENT_CONNECTED) {
+        ESP_LOGI(TAG, "Ethernet Layer 2 gateway: link up");
+        eth_link_up = true;
+        eth_sta_l2_gateway_set_ethernet_link(true);
+    } else if (event_id == ETHERNET_EVENT_DISCONNECTED) {
+        ESP_LOGI(TAG, "Ethernet Layer 2 gateway: link down");
+        eth_link_up = false;
+        eth_sta_l2_gateway_set_ethernet_link(false);
+    }
+#else
     if (event_base == ETH_EVENT) {
         if (event_id == ETHERNET_EVENT_CONNECTED) {
             ESP_LOGI(TAG, "Ethernet downlink: link up");
@@ -533,20 +568,28 @@ static void eth_downlink_event_handler(void* arg, esp_event_base_t event_base,
         // VPN tunnel as default if route-all mode is active.
         vpn_reassert_default_route();
     }
+#endif
 }
 
 // W5500 custom SPI driver lives in components/eth_w5500/w5500_spi_driver.c
 
 void router_init(const uint8_t* mac, const char* ssid, const char* ent_username, const char* ent_identity, const char* passwd, const char* static_ip, const char* subnet_mask, const char* gateway_addr, const char* ap_ip)
 {
+#if CONFIG_STA_ETH_L2_GATEWAY
+    (void)static_ip;
+    (void)subnet_mask;
+    (void)gateway_addr;
+    (void)ap_ip;
+#else
     esp_netif_dns_info_t dnsserver;
+#endif
 
     wifi_event_group = xEventGroupCreate();
 
     esp_netif_init();
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    // --- Ethernet downlink with DHCP server ---
+    // --- Ethernet interface ---
 #if defined(CONFIG_ETH_DOWNLINK_W5500)
     // W5500 SPI Ethernet (ESP32-C3 SuperMini)
     // GPIO ISR service required by the W5500 INT pin handler
@@ -626,6 +669,9 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
 
     esp_eth_config_t config = ETH_DEFAULT_CONFIG(eth_mac, phy);
     config.check_link_period_ms = 1000;  // poll every 1s; debounce=4 → 4s to confirm link-down
+#if CONFIG_STA_ETH_L2_GATEWAY
+    config.stack_input = eth_sta_l2_gateway_eth_input;
+#endif
     ESP_ERROR_CHECK(esp_eth_driver_install(&config, &eth_handle));
 
 #if defined(CONFIG_ETH_DOWNLINK_W5500)
@@ -640,6 +686,12 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
     }
 #endif
 
+#if CONFIG_STA_ETH_L2_GATEWAY
+    ESP_ERROR_CHECK(eth_sta_l2_gateway_init(eth_handle));
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID,
+                                               &eth_downlink_event_handler, NULL));
+    ESP_LOGI(TAG, "Layer 2 gateway enabled; Ethernet source MAC will be cloned to Wi-Fi STA");
+#else
     // Configure Ethernet netif. Default: static IP (and optionally DHCP server).
     // Special "Ethernet uplink" mode (eth_dhcpc_enabled): DHCP client, no server,
     // and a higher route priority so the Ethernet gateway becomes the default route.
@@ -707,8 +759,12 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
     ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &eth_downlink_event_handler, NULL));
     // In Ethernet uplink (DHCP client) mode we also need the GOT_IP event to apply NAT/routing
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &eth_downlink_event_handler, NULL));
+#endif
 
     // --- WiFi STA uplink ---
+#if CONFIG_STA_ETH_L2_GATEWAY
+    wifiSTA = NULL;
+#else
     wifiSTA = esp_netif_create_default_wifi_sta();
 
     // Set DHCP client hostname (Option 12)
@@ -734,6 +790,7 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
         esp_netif_set_dns_info(wifiSTA, ESP_NETIF_DNS_MAIN, &static_dns);
         apply_portmap_tab();
     }
+#endif
 
     // WiFi STA event handler
     esp_event_handler_instance_t instance_any_id;
@@ -796,22 +853,34 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
         }
 
         if (mac != NULL) {
+#if CONFIG_STA_ETH_L2_GATEWAY
+            ESP_LOGW(TAG, "Configured STA MAC is ignored in Layer 2 gateway mode");
+#else
             ESP_ERROR_CHECK(esp_wifi_set_mac(ESP_IF_WIFI_STA, mac));
+#endif
         }
     }
 
     ESP_ERROR_CHECK(esp_wifi_start());
-#if defined(CONFIG_ETH_DOWNLINK_W5500)
-    // Single-core C3: disable WiFi power saving to reduce TX latency
+#if CONFIG_STA_ETH_L2_GATEWAY || defined(CONFIG_ETH_DOWNLINK_W5500)
+    // Reduce bridge TX latency; also needed on the single-core C3.
     esp_wifi_set_ps(WIFI_PS_NONE);
 #endif
     ESP_ERROR_CHECK(esp_eth_start(eth_handle));
 
     if (strlen(ssid) > 0) {
+#if CONFIG_STA_ETH_L2_GATEWAY
+        ESP_LOGI(TAG, "Wi-Fi STA + Ethernet Layer 2 gateway initialized.");
+#else
         ESP_LOGI(TAG, "WiFi STA uplink + Ethernet downlink initialized.");
+#endif
         ESP_LOGI(TAG, "connect to ap SSID: %s ", ssid);
     } else {
+#if CONFIG_STA_ETH_L2_GATEWAY
+        ESP_LOGI(TAG, "Wi-Fi STA unconfigured; Layer 2 gateway is waiting for credentials.");
+#else
         ESP_LOGI(TAG, "WiFi STA uplink unconfigured, Ethernet downlink active.");
+#endif
     }
 }
 
@@ -1102,6 +1171,7 @@ void app_main(void)
     pthread_t t1;
     pthread_create(&t1, NULL, led_status_thread, NULL);
 
+#if !CONFIG_STA_ETH_L2_GATEWAY
     if (eth_nat_enabled) {
         ip_napt_enable(my_ap_ip, 1);
         ESP_LOGI(TAG, "NAT is enabled");
@@ -1156,6 +1226,7 @@ void app_main(void)
 
     // Initialize NetFlow v5 exporter (disabled by default)
     netflow_init();
+#endif
 
 
     initialize_console();
@@ -1163,10 +1234,16 @@ void app_main(void)
     /* Register commands */
     esp_console_register_help_command();
     register_system();
+#if CONFIG_STA_ETH_L2_GATEWAY
+    register_sta_l2_gateway();
+#else
     register_router();
+#endif
 
 #ifdef CONFIG_MQTT_HOMEASSISTANT
+#if !CONFIG_STA_ETH_L2_GATEWAY
     mqtt_ha_init();
+#endif
 #endif
 
     /* Prompt to be printed before each line.
@@ -1175,8 +1252,13 @@ void app_main(void)
     const char* prompt = LOG_COLOR_I "esp32> " LOG_RESET_COLOR;
 
     printf("\n"
+#if CONFIG_STA_ETH_L2_GATEWAY
+           "ESP32 Wi-Fi STA to Ethernet Layer 2 gateway\n"
+           "Frames are bridged transparently; no routing or NAT is active.\n"
+#else
            "ESP32 ETHERNET ROUTER\n"
            "WiFi STA uplink + Ethernet downlink\n"
+#endif
            "Type 'help' to get the list of commands.\n"
            "Use UP/DOWN arrows to navigate through command history.\n"
            "Press TAB when typing command name to auto-complete.\n");
@@ -1184,7 +1266,11 @@ void app_main(void)
     if (strlen(ssid) == 0) {
          printf("\n"
                "Unconfigured WiFi\n"
+#if CONFIG_STA_ETH_L2_GATEWAY
+               "Configure using 'set_sta <ssid> <password>' and restart.\n");
+#else
                "Configure using 'set_sta' and restart.\n");
+#endif
     }
 
     /* Figure out if the terminal supports escape sequences */

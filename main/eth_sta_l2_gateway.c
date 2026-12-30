@@ -68,6 +68,10 @@ esp_err_t eth_sta_l2_gateway_eth_input(esp_eth_handle_t eth_handle,
         free(buffer);
         return ESP_ERR_INVALID_SIZE;
     }
+    if (s_tx_queue == NULL) {
+        free(buffer);
+        return ESP_ERR_INVALID_STATE;
+    }
 
     l2_packet_t packet = {
         .buffer = buffer,
