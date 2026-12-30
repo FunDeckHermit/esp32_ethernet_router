@@ -189,7 +189,7 @@ static IRAM_ATTR nf_flow_t *flow_find_or_create(const nf_key_t *key, uint32_t no
 
 /* ── Hot path ───────────────────────────────────────────────────────────────── */
 
-IRAM_ATTR void netflow_account(struct pbuf *p, uint8_t dir)
+void netflow_account(struct pbuf *p, uint8_t dir)
 {
     if (!(atomic_load_explicit(&s_directions, memory_order_relaxed) & dir)) return;
     if (s_table == NULL) return;
