@@ -18,6 +18,15 @@ endmenu
 
 menu "Ethernet Downlink"
 
+    config STA_ETH_L2_GATEWAY
+        bool "Transparent Wi-Fi STA to Ethernet Layer 2 gateway"
+        default n
+        help
+            Forward Ethernet frames directly over Wi-Fi STA without routing or NAT.
+            The first downstream source MAC is cloned onto the Wi-Fi station; only
+            one downstream MAC is supported. Configure the Wi-Fi credentials using
+            the serial console's set_sta command.
+
     choice ETH_DOWNLINK_TYPE
         prompt "Ethernet downlink driver"
         default ETH_DOWNLINK_EMAC

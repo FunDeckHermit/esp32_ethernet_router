@@ -88,6 +88,8 @@ typedef struct {
     uint8_t          *tx_active_buf;                  // pool buffer in-flight (NULL for inline TX or when idle)
     uint64_t          tx_start_us;                    // esp_timer_get_time() when SEND was issued
     SemaphoreHandle_t tx_idle_sem;                    // binary sem (count=1 when TX idle, 0 when SEND in flight)
+    bool              promiscuous;
+    bool              all_multicast;
 } emac_w5500_t;
 
 /* Single-instance pointer used by w5500_get_diag() */
@@ -362,6 +364,18 @@ err:
     return ret;
 }
 
+static uint8_t w5500_socket_mode(const emac_w5500_t *emac)
+{
+    uint8_t mode = W5500_SMR_MAC_RAW;
+    if (!emac->promiscuous) {
+        mode |= W5500_SMR_MAC_FILTER;
+    }
+    if (!emac->all_multicast && emac->mcast_cnt == 0) {
+        mode |= W5500_SMR_MAC_BLOCK_MCAST;
+    }
+    return mode;
+}
+
 static esp_err_t w5500_setup_default(emac_w5500_t *emac)
 {
     esp_err_t ret = ESP_OK;
@@ -387,8 +401,8 @@ static esp_err_t w5500_setup_default(emac_w5500_t *emac)
     /* Disable interrupt for all sockets by default */
     reg_value = 0;
     ESP_GOTO_ON_ERROR(w5500_write(emac, W5500_REG_SIMR, &reg_value, sizeof(reg_value)), err, TAG, "write SIMR failed");
-    /* Enable MAC RAW mode for SOCK0, enable MAC filter, no blocking broadcast and block multicast */
-    reg_value = W5500_SMR_MAC_RAW | W5500_SMR_MAC_FILTER | W5500_SMR_MAC_BLOCK_MCAST;
+    /* Restore the configured receive mode whenever SOCK0 is opened or recovered. */
+    reg_value = w5500_socket_mode(emac);
     ESP_GOTO_ON_ERROR(w5500_write(emac, W5500_REG_SOCK_MR(0), &reg_value, sizeof(reg_value)), err, TAG, "write SMR failed");
     /* Enable receive and send-done events for SOCK0 */
     reg_value = W5500_SIR_RECV | W5500_SIR_SEND;
@@ -568,7 +582,7 @@ static esp_err_t emac_w5500_del_mac_filter(esp_eth_mac_t *mac, uint8_t *addr)
     }
     if (emac->mcast_cnt == 0) {
         // W5500 doesn't have specific MAC filter, so we just block multicast
-        ESP_GOTO_ON_ERROR(emac_w5500_set_block_ip4_mcast(mac, true), err, TAG, "set block multicast failed");
+        ESP_GOTO_ON_ERROR(emac_w5500_set_block_ip4_mcast(mac, !emac->all_multicast), err, TAG, "set block multicast failed");
     }
 err:
     return ret;
@@ -657,6 +671,7 @@ static esp_err_t emac_w5500_set_promiscuous(esp_eth_mac_t *mac, bool enable)
         smr |= W5500_SMR_MAC_FILTER;
     }
     ESP_GOTO_ON_ERROR(w5500_write(emac, W5500_REG_SOCK_MR(0), &smr, sizeof(smr)), err, TAG, "write SMR failed");
+    emac->promiscuous = enable;
 
 err:
     return ret;
@@ -665,7 +680,8 @@ err:
 static esp_err_t emac_w5500_set_all_multicast(esp_eth_mac_t *mac, bool enable)
 {
     emac_w5500_t *emac = __containerof(mac, emac_w5500_t, parent);
-    ESP_RETURN_ON_ERROR(emac_w5500_set_block_ip4_mcast(mac, !enable), TAG, "set block multicast failed");
+    ESP_RETURN_ON_ERROR(emac_w5500_set_block_ip4_mcast(mac, !enable && emac->mcast_cnt == 0), TAG, "set block multicast failed");
+    emac->all_multicast = enable;
     emac->mcast_cnt = 0;
     if (enable) {
         ESP_LOGW(TAG, "W5500 filters in IP multicast frames only!");
@@ -937,7 +953,7 @@ static void emac_w5500_task(void *arg)
              * 0x00 (TCP default) and buffer sizes shrink to 2KB. */
             uint8_t sock_mr = 0;
             if (w5500_read(emac, W5500_REG_SOCK_MR(0), &sock_mr, sizeof(sock_mr)) == ESP_OK
-                    && sock_mr != (W5500_SMR_MAC_RAW | W5500_SMR_MAC_FILTER | W5500_SMR_MAC_BLOCK_MCAST)) {
+                    && sock_mr != w5500_socket_mode(emac)) {
                 ESP_LOGW(TAG, "W5500 register reset detected (SOCK_MR=0x%02X) — re-initialising", sock_mr);
                 w5500_reopen_socket(emac);
             }
