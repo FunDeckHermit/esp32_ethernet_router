@@ -14,9 +14,11 @@ Existing Wi-Fi AP  <~~~~ Wi-Fi STA ~~~~>  ESP32 + Ethernet  <---->  one wired ho
 
 The gateway forwards Ethernet frames over Wi-Fi using [David Cermak's STA MAC-cloning technique](https://github.com/david-cermak/eth-ap-nat/tree/main/eth-sta-L2). It works with ordinary access points that do not support WDS/four-address mode, but supports only **one downstream source MAC**. Connect one host, or a downstream router that NATs its clients; other source MACs are dropped. The gateway itself does not run IP routing, NAT, DHCP, web management, or network services. The W5500 has hardware limitations on reception of some non-IP multicast frames.
 
+ESP-IoT-Bridge's Station-to-Ethernet mode uses IP forwarding with DHCP/NAT, rather than this raw-frame MAC-cloning path. That does not preserve the single wired client's Layer 2 identity, so this gateway keeps the small custom forwarder instead of enabling an incompatible bridge netif.
+
 ### Prebuilt ESP32-S3 firmware
 
-The release pipeline builds this gateway mode for ESP32-S3 + W5500 whenever a GitHub release is published. Download the [latest merged flash image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin) and its `.sha256` file. The image includes the bootloader, partition table, OTA data, and application:
+The release pipeline builds this gateway mode for ESP32-S3 + W5500 with ESP-IDF `v6.2-beta1` (the latest published 6.2 prerelease; the latest stable is 6.1.1) whenever a GitHub release is published. Download the [latest merged flash image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin) and its `.sha256` file. A manual workflow run also builds an artifact for pre-release testing. The image includes the bootloader, partition table, OTA data, and application:
 
 ```bash
 sha256sum -c esp32-ethernet-l2-gateway-esp32s3.bin.sha256
