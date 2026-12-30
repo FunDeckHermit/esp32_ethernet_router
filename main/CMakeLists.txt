@@ -7,7 +7,7 @@ idf_component_register(SRCS "esp32_nat_router.c"
                             "eth_sta_l2_gateway.c"
                             "eth_espnow_l2_tunnel.c"
                     INCLUDE_DIRS "."
-                    PRIV_REQUIRES pcap_capture esp_wifi esp_netif console nvs_flash driver esp_http_server fatfs cmd_router dhcpserver wpa_supplicant cmd_system acl remote_console syslog json esp_wireguard esp_eth http_server app_update led_strip eth_w5500 esp_system mqtt_ha espressif__mdns netflow esp_partition)
+                    PRIV_REQUIRES pcap_capture esp_wifi esp_netif console nvs_flash driver esp_http_server fatfs cmd_router dhcpserver wpa_supplicant cmd_system acl remote_console syslog esp_wireguard esp_eth http_server app_update led_strip eth_w5500 esp_system mqtt_ha espressif__mdns netflow esp_partition)
 
 # Performance optimization for the hot-path packet processing code
 target_compile_options(${COMPONENT_LIB} PRIVATE -O2)
