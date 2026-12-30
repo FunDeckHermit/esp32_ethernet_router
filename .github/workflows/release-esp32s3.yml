@@ -1,0 +1,55 @@
+name: Release ESP32-S3 Layer 2 gateway
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and merge ESP32-S3 firmware
+        uses: espressif/esp-idf-ci-action@v1
+        with:
+          esp_idf_version: v5.5.2
+          target: esp32s3
+          path: .
+          command: |
+            set -euo pipefail
+            idf.py -B build_release_s3 \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3 \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_l2" \
+              set-target esp32s3
+            grep -Fxq 'CONFIG_STA_ETH_L2_GATEWAY=y' sdkconfig.release.w5500_s3
+            grep -Fxq 'CONFIG_ETH_DOWNLINK_W5500=y' sdkconfig.release.w5500_s3
+            idf.py -B build_release_s3 \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3 \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_l2" \
+              build
+            mkdir -p release
+            esptool.py --chip esp32s3 merge_bin \
+              --flash_mode dio --flash_freq 40m --flash_size 4MB \
+              -o release/esp32-ethernet-l2-gateway-esp32s3.bin \
+              0x0 build_release_s3/bootloader/bootloader.bin \
+              0x8000 build_release_s3/partition_table/partition-table.bin \
+              0xf000 build_release_s3/ota_data_initial.bin \
+              0x20000 build_release_s3/esp32_eth_router.bin
+            test -s release/esp32-ethernet-l2-gateway-esp32s3.bin
+            (cd release && sha256sum esp32-ethernet-l2-gateway-esp32s3.bin \
+              > esp32-ethernet-l2-gateway-esp32s3.bin.sha256)
+
+      - name: Upload firmware to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            release/esp32-ethernet-l2-gateway-esp32s3.bin \
+            release/esp32-ethernet-l2-gateway-esp32s3.bin.sha256 \
+            --clobber \
+            --repo "$GITHUB_REPOSITORY"

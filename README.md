@@ -1,27 +1,39 @@
-# ESP32 Ethernet Router
+# ESP32 Wi-Fi-to-Ethernet Gateway and Router
 
 For a focused first-boot and WT32-ETH01 flashing walkthrough, see the
 [WT32-ETH01 setup guide](docs/WT32-ETH01_SETUP.md).
 
-Firmware for the **[WT32-ETH01](https://github.com/egnor/wt32-eth01)** board (and boards with a W5500 ethernet module) that turns it into a compact network router. 
-
-**Derived from** [esp32_nat_router](https://github.com/martin-ger/esp32_nat_router). The original project uses WiFi as the downlink (AP) and (as one option) Ethernet as the uplink. This variant reverses that: **WiFi STA is the uplink** (Internet) and **Ethernet is the downlink** (LAN). If you are looking for a plain ESP32 **Ethernet AP** (Layer 2 bridge), check out [esp32_eth_wifi_bridge](https://github.com/martin-ger/esp32_eth_wifi_bridge).
-
-The board connects to an existing WiFi network as a client (STA) and shares that connection with wired devices through its Ethernet port. On a factory-fresh boot, the Ethernet side automatically comes up as the onboarding AP at `192.168.4.1` with DHCP and the web configuration page, so no serial configuration is required. Enter the upstream WiFi credentials there and reboot; they are stored in NVS. After that, the Ethernet side runs its own IP subnet, an optional DHCP server, and optional NAT — so Ethernet clients need no special configuration and get transparent Internet access.
-
-<img src="https://raw.githubusercontent.com/martin-ger/esp32_ethernet_router/refs/heads/main/esp32_ethernet_router_topo.png">
-
-All traffic from Ethernet clients is NATed through the router's WiFi uplink address by default, so the upstream network sees only a single client. NAT can be disabled for routed (non-NATed) operation if the upstream network knows the `192.168.4.0/24` subnet. A WireGuard VPN tunnel can optionally replace or supplement the direct uplink path, with a kill switch that blocks unprotected traffic when the tunnel is down.
-
-All settings are managed through a browser-based web interface or via the serial console at 115200 bps. After boot the router is reachable by name at `http://esp32-eth-router.local` (or whatever hostname is configured) from any LAN client that supports mDNS — no need to look up the IP.
+Firmware for the **[WT32-ETH01](https://github.com/egnor/wt32-eth01)** and ESP32-S3 + W5500 boards. Its main goal is a Wi-Fi STA to single Ethernet-port **Layer 2 gateway**: connect one wired device to an existing Wi-Fi network so the device gets its network configuration directly from that network. An IP router mode is also available.
 
 ## Transparent Layer 2 Gateway
 
-An alternative build mode forwards Ethernet frames directly over the Wi-Fi STA connection using [David Cermak's STA MAC-cloning technique](https://github.com/david-cermak/eth-ap-nat/tree/main/eth-sta-L2). Enable **Ethernet Downlink → Transparent Wi-Fi STA to Ethernet Layer 2 gateway** in `idf.py menuconfig`, then build and flash as usual. The normal routed/NAT firmware remains the default.
+```text
+Existing Wi-Fi AP  <~~~~ Wi-Fi STA ~~~~>  ESP32 + Ethernet  <---->  one wired host
+ DHCP / gateway                            Layer 2 gateway            AP DHCP / IP
+```
 
-This mode does not run IP routing, NAT, DHCP, the web UI, or network management services. The Ethernet client obtains its IP configuration from the upstream network. Configure Wi-Fi credentials from the serial console with `set_sta <ssid> <password>` and restart; existing credentials are reused. Only `set_sta` and system commands are exposed in the console.
+The gateway forwards Ethernet frames over Wi-Fi using [David Cermak's STA MAC-cloning technique](https://github.com/david-cermak/eth-ap-nat/tree/main/eth-sta-L2). It works with ordinary access points that do not support WDS/four-address mode, but supports only **one downstream source MAC**. Connect one host, or a downstream router that NATs its clients; other source MACs are dropped. The gateway itself does not run IP routing, NAT, DHCP, web management, or network services. The W5500 has hardware limitations on reception of some non-IP multicast frames.
 
-The first valid Ethernet source MAC is cloned to the Wi-Fi STA interface. This is necessary for standard Wi-Fi APs that do not support four-address/WDS bridging, and means only **one downstream source MAC** is supported. Connect one host, or a downstream router that NATs its clients; additional distinct source MACs are dropped. The feature works with either supported Ethernet driver (LAN8720 EMAC or W5500); the W5500's hardware limits reception of some non-IP multicast frames.
+### Prebuilt ESP32-S3 firmware
+
+The release pipeline builds this gateway mode for ESP32-S3 + W5500 whenever a GitHub release is published. Download the [latest merged flash image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin) and its `.sha256` file. The image includes the bootloader, partition table, OTA data, and application:
+
+```bash
+sha256sum -c esp32-ethernet-l2-gateway-esp32s3.bin.sha256
+python -m esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 esp32-ethernet-l2-gateway-esp32s3.bin
+```
+
+The full flash image overwrites NVS, so it is intended for initial provisioning and Wi-Fi credentials must be entered again after flashing. Connect to the serial console and run `set_sta <ssid> <password>`, then restart.
+
+To build the Layer 2 mode for other supported boards, enable **Ethernet Downlink → Transparent Wi-Fi STA to Ethernet Layer 2 gateway** in `idf.py menuconfig`. The normal routed/NAT firmware remains the default build.
+
+## Router mode
+
+**Derived from** [esp32_nat_router](https://github.com/martin-ger/esp32_nat_router), this mode uses Wi-Fi STA as the uplink and Ethernet as a LAN downlink. On a factory-fresh boot, Ethernet comes up at `192.168.4.1` with DHCP and a web configuration page for entering Wi-Fi credentials. The Ethernet side then runs its own subnet with optional DHCP and NAT.
+
+<img src="https://raw.githubusercontent.com/FunDeckHermit/esp32_ethernet_router/refs/heads/main/esp32_ethernet_router_topo.png">
+
+Ethernet client traffic is NATed through the Wi-Fi uplink by default. NAT can be disabled for routed operation if the upstream network knows the Ethernet subnet. WireGuard VPN can replace or supplement the direct uplink, with an optional kill switch. In this mode settings are managed by browser or serial console; the router is reachable at `http://esp32-eth-router.local` (or its configured hostname) from clients supporting mDNS.
 
 ---
 

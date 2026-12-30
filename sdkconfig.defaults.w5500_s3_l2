@@ -1,0 +1,2 @@
+# Build the transparent Wi-Fi STA to Ethernet Layer 2 gateway.
+CONFIG_STA_ETH_L2_GATEWAY=y
