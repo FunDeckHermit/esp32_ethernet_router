@@ -36,8 +36,11 @@ extern "C" {
 #endif
 
 #include <stdint.h>
+#include <stddef.h>
 #include <esp_err.h>
 #include <lwip/netif.h>
+
+#define ESP_WIREGUARD_KEY_B64_SIZE (45)
 
 #define ESP_WIREGUARD_CONFIG_DEFAULT() { \
     .private_key = NULL, \
@@ -155,6 +158,38 @@ esp_err_t esp_wireguardif_peer_is_up(wireguard_ctx_t *ctx);
  *      - ESP_OK on success.
  */
 esp_err_t esp_wireguard_disconnect(wireguard_ctx_t *ctx);
+
+/** Generate a base64 private key and derive its base64 public key. */
+esp_err_t esp_wireguard_generate_private_key(char *out, size_t out_size);
+esp_err_t esp_wireguard_public_key(const char *private_key, char *out, size_t out_size);
+
+/**
+ * Derive directional ESP-NOW link keys using WireGuard's X25519 and BLAKE2s
+ * primitives. The public keys are exchanged in the clear, so this protects
+ * against passive capture but does not authenticate peers against active MITM.
+ */
+esp_err_t esp_wireguard_derive_link_keys(const char *private_key,
+                                         const char *peer_public_key,
+                                         const uint8_t local_mac[6],
+                                         const uint8_t peer_mac[6],
+                                         uint8_t tx_key[32],
+                                         uint8_t rx_key[32]);
+
+/** Encrypt/decrypt packet data with WireGuard's ChaCha20-Poly1305 primitive. */
+esp_err_t esp_wireguard_link_encrypt(const uint8_t key[32],
+                                     uint64_t nonce,
+                                     const uint8_t *aad,
+                                     size_t aad_len,
+                                     const uint8_t *plaintext,
+                                     size_t plaintext_len,
+                                     uint8_t *ciphertext);
+esp_err_t esp_wireguard_link_decrypt(const uint8_t key[32],
+                                     uint64_t nonce,
+                                     const uint8_t *aad,
+                                     size_t aad_len,
+                                     const uint8_t *ciphertext,
+                                     size_t ciphertext_len,
+                                     uint8_t *plaintext);
 
 #ifdef __cplusplus
 }

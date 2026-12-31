@@ -40,8 +40,11 @@
 #include <lwip/err.h>
 #include <esp_err.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_wireguard.h>
 
+#include "crypto.h"
+#include "wireguard.h"
 #include "wireguard-platform.h"
 #include "wireguardif.h"
 
@@ -274,6 +277,156 @@ static esp_err_t esp_wireguard_netif_create(const wireguard_config_t *config)
     err = ESP_OK;
 fail:
     return err;
+}
+
+static esp_err_t encode_wireguard_key(const uint8_t *key, char *out, size_t out_size)
+{
+    size_t encoded_len = out_size;
+    return wireguard_base64_encode(key, WIREGUARD_PUBLIC_KEY_LEN, out, &encoded_len)
+               ? ESP_OK
+               : ESP_ERR_INVALID_SIZE;
+}
+
+esp_err_t esp_wireguard_generate_private_key(char *out, size_t out_size)
+{
+    uint8_t key[WIREGUARD_PRIVATE_KEY_LEN];
+    if (out == NULL || out_size < ESP_WIREGUARD_KEY_B64_SIZE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    /* Wi-Fi must be enabled so esp_fill_random() has full entropy. */
+    esp_fill_random(key, sizeof(key));
+    key[0] &= 248;
+    key[31] = (key[31] & 127) | 64;
+    esp_err_t ret = encode_wireguard_key(key, out, out_size);
+    crypto_zero(key, sizeof(key));
+    return ret;
+}
+
+esp_err_t esp_wireguard_public_key(const char *private_key, char *out, size_t out_size)
+{
+    static const uint8_t basepoint[WIREGUARD_PUBLIC_KEY_LEN] = { 9 };
+    uint8_t private_bytes[WIREGUARD_PRIVATE_KEY_LEN] = { 0 };
+    uint8_t public_bytes[WIREGUARD_PUBLIC_KEY_LEN] = { 0 };
+    size_t key_len = sizeof(private_bytes);
+    esp_err_t ret = ESP_ERR_INVALID_ARG;
+
+    if (out == NULL || out_size < ESP_WIREGUARD_KEY_B64_SIZE ||
+        private_key == NULL ||
+        !wireguard_base64_decode(private_key, private_bytes, &key_len) ||
+        key_len != sizeof(private_bytes)) {
+        goto cleanup;
+    }
+    if (wireguard_x25519(public_bytes, private_bytes, basepoint) == 0) {
+        ret = encode_wireguard_key(public_bytes, out, out_size);
+    }
+
+cleanup:
+    crypto_zero(private_bytes, sizeof(private_bytes));
+    crypto_zero(public_bytes, sizeof(public_bytes));
+    return ret;
+}
+
+static bool decode_wireguard_key(const char *encoded, uint8_t key[WIREGUARD_PUBLIC_KEY_LEN])
+{
+    size_t key_len = WIREGUARD_PUBLIC_KEY_LEN;
+    return encoded != NULL &&
+           wireguard_base64_decode(encoded, key, &key_len) &&
+           key_len == WIREGUARD_PUBLIC_KEY_LEN;
+}
+
+esp_err_t esp_wireguard_derive_link_keys(const char *private_key,
+                                         const char *peer_public_key,
+                                         const uint8_t local_mac[6],
+                                         const uint8_t peer_mac[6],
+                                         uint8_t tx_key[32],
+                                         uint8_t rx_key[32])
+{
+    static const char label[] = "ESPNOW-L2-TX";
+    uint8_t private_bytes[WIREGUARD_PRIVATE_KEY_LEN] = { 0 };
+    uint8_t public_bytes[WIREGUARD_PUBLIC_KEY_LEN] = { 0 };
+    uint8_t shared_secret[WIREGUARD_SESSION_KEY_LEN] = { 0 };
+    uint8_t context[sizeof(label) - 1 + 12] = { 0 };
+    size_t private_len = sizeof(private_bytes);
+    esp_err_t ret = ESP_ERR_INVALID_ARG;
+
+    if (local_mac == NULL || peer_mac == NULL || tx_key == NULL || rx_key == NULL ||
+        private_key == NULL || peer_public_key == NULL ||
+        !wireguard_base64_decode(private_key, private_bytes, &private_len) ||
+        private_len != sizeof(private_bytes) ||
+        !decode_wireguard_key(peer_public_key, public_bytes)) {
+        goto cleanup;
+    }
+    if (wireguard_x25519(shared_secret, private_bytes, public_bytes) != 0 ||
+        crypto_equal(shared_secret, (uint8_t[WIREGUARD_SESSION_KEY_LEN]){ 0 },
+                     sizeof(shared_secret))) {
+        ret = ESP_ERR_INVALID_RESPONSE;
+        goto cleanup;
+    }
+
+    memcpy(context, label, sizeof(label) - 1);
+    memcpy(context + sizeof(label) - 1, local_mac, 6);
+    memcpy(context + sizeof(label) - 1 + 6, peer_mac, 6);
+    if (wireguard_blake2s(tx_key, 32, shared_secret, sizeof(shared_secret),
+                          context, sizeof(context)) != 0) {
+        ret = ESP_FAIL;
+        goto cleanup;
+    }
+    memcpy(context + sizeof(label) - 1, peer_mac, 6);
+    memcpy(context + sizeof(label) - 1 + 6, local_mac, 6);
+    if (wireguard_blake2s(rx_key, 32, shared_secret, sizeof(shared_secret),
+                          context, sizeof(context)) != 0) {
+        ret = ESP_FAIL;
+        goto cleanup;
+    }
+    ret = ESP_OK;
+
+cleanup:
+    crypto_zero(private_bytes, sizeof(private_bytes));
+    crypto_zero(public_bytes, sizeof(public_bytes));
+    crypto_zero(shared_secret, sizeof(shared_secret));
+    crypto_zero(context, sizeof(context));
+    if (ret != ESP_OK) {
+        if (tx_key != NULL) crypto_zero(tx_key, 32);
+        if (rx_key != NULL) crypto_zero(rx_key, 32);
+    }
+    return ret;
+}
+
+esp_err_t esp_wireguard_link_encrypt(const uint8_t key[32],
+                                     uint64_t nonce,
+                                     const uint8_t *aad,
+                                     size_t aad_len,
+                                     const uint8_t *plaintext,
+                                     size_t plaintext_len,
+                                     uint8_t *ciphertext)
+{
+    if (key == NULL || ciphertext == NULL || (aad_len > 0 && aad == NULL) ||
+        (plaintext_len > 0 && plaintext == NULL)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    wireguard_aead_encrypt(ciphertext, plaintext, plaintext_len, aad, aad_len, nonce, key);
+    return ESP_OK;
+}
+
+esp_err_t esp_wireguard_link_decrypt(const uint8_t key[32],
+                                     uint64_t nonce,
+                                     const uint8_t *aad,
+                                     size_t aad_len,
+                                     const uint8_t *ciphertext,
+                                     size_t ciphertext_len,
+                                     uint8_t *plaintext)
+{
+    if (key == NULL || ciphertext == NULL || plaintext == NULL ||
+        (aad_len > 0 && aad == NULL) || ciphertext_len < WIREGUARD_AUTHTAG_LEN) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!wireguard_aead_decrypt(plaintext, ciphertext,
+                                ciphertext_len - WIREGUARD_AUTHTAG_LEN,
+                                aad, aad_len, nonce, key)) {
+        return ESP_ERR_INVALID_CRC;
+    }
+    return ESP_OK;
 }
 
 esp_err_t esp_wireguard_init(wireguard_config_t *config, wireguard_ctx_t *ctx)

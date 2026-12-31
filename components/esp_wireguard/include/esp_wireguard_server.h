@@ -22,10 +22,8 @@ extern "C" {
 #include <stddef.h>
 #include <stdint.h>
 #include <esp_err.h>
+#include <esp_wireguard.h>
 #include <lwip/netif.h>
-
-/** Size of a buffer holding a base64 WireGuard key including the NUL. */
-#define ESP_WIREGUARD_KEY_B64_SIZE  (45)
 
 /** Length of a TAI64N handshake timestamp. */
 #define ESP_WIREGUARD_TIMESTAMP_LEN (12)
@@ -122,23 +120,6 @@ esp_err_t esp_wireguard_server_get_peer_stats(const char *public_key,
  * @return ESP_OK, ESP_ERR_INVALID_STATE if not running, ESP_ERR_INVALID_ARG.
  */
 esp_err_t esp_wireguard_server_get_stats(esp_wireguard_server_stats_t *stats);
-
-/**
- * @brief Generate a new private key from the hardware RNG.
- *
- * The RNG is only a true random source while Wi-Fi or Bluetooth is enabled
- * (or the bootloader entropy source is active), see esp_fill_random().
- *
- * @param[out] out  buffer of at least ESP_WIREGUARD_KEY_B64_SIZE bytes.
- */
-esp_err_t esp_wireguard_generate_private_key(char *out, size_t out_size);
-
-/**
- * @brief Derive the base64 public key from a base64 private key.
- *
- * Costs one X25519 operation in the calling task.
- */
-esp_err_t esp_wireguard_public_key(const char *private_key, char *out, size_t out_size);
 
 #ifdef __cplusplus
 }
