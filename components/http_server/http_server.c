@@ -3346,7 +3346,7 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
     }
     SEND_CHUNK(req, "<button type='submit'>Save policy</button></form>",
                HTTPD_RESP_USE_STRLEN);
-    char status[256];
+    char status[384];
     snprintf(status, sizeof(status),
              "<p>Remembered remotes: %u of 16</p>"
              "<p>Pairing uses the configured active-low button on the hub and new remote. "
