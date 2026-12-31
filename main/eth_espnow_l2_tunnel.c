@@ -744,6 +744,21 @@ static uint8_t mesh_coordinator_lease_remaining(TickType_t now)
     return remaining;
 }
 
+static void mesh_channel_limits(uint8_t *first, uint8_t *last)
+{
+    *first = 1;
+    *last = 13;
+    wifi_country_t country;
+    if (esp_wifi_get_country(&country) == ESP_OK &&
+        country.schan >= 1 && country.schan <= 13 &&
+        country.nchan > 0) {
+        *first = country.schan;
+        const uint16_t country_last =
+            (uint16_t)country.schan + country.nchan - 1U;
+        *last = country_last > 13 ? 13 : (uint8_t)country_last;
+    }
+}
+
 static void mesh_service_channel(TickType_t now)
 {
 #if CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP
@@ -759,12 +774,19 @@ static void mesh_service_channel(TickType_t now)
         if (s_mesh_channel_switch_target == 0 &&
             (int32_t)(now - s_mesh_next_channel_switch) >= 0) {
             uint8_t current_channel = CONFIG_ESPNOW_L2_CHANNEL;
+            uint8_t first_channel;
+            uint8_t last_channel;
+            mesh_channel_limits(&first_channel, &last_channel);
             wifi_second_chan_t second_channel;
             if (esp_wifi_get_channel(&current_channel, &second_channel) != ESP_OK) {
                 current_channel = CONFIG_ESPNOW_L2_CHANNEL;
             }
-            s_mesh_channel_switch_target =
-                current_channel >= 13 ? 1 : current_channel + 1;
+            if (current_channel < first_channel || current_channel > last_channel) {
+                current_channel = first_channel;
+            }
+            s_mesh_channel_switch_target = current_channel >= last_channel
+                                               ? first_channel
+                                               : current_channel + 1;
             s_mesh_channel_switch_at =
                 now + pdMS_TO_TICKS(ESPNOW_L2_MESH_CHANNEL_ANNOUNCE_MS);
             s_mesh_next_channel_switch =
@@ -793,11 +815,15 @@ static void mesh_service_channel(TickType_t now)
     const bool coordinator_known = !mesh_mac_is_zero(s_mesh_orchestrator_mac);
     if (!coordinator_known && (!ESPNOW_L2_IS_HUB || !s_ethernet_up) &&
         (int32_t)(now - s_mesh_next_channel_scan) >= 0) {
-        if (s_mesh_scan_channel < 1 || s_mesh_scan_channel > 13) {
+        uint8_t first_channel;
+        uint8_t last_channel;
+        mesh_channel_limits(&first_channel, &last_channel);
+        if (s_mesh_scan_channel < first_channel ||
+            s_mesh_scan_channel > last_channel) {
             s_mesh_scan_channel = CONFIG_ESPNOW_L2_CHANNEL;
         } else {
-            s_mesh_scan_channel = s_mesh_scan_channel >= 13
-                                      ? 1
+            s_mesh_scan_channel = s_mesh_scan_channel >= last_channel
+                                      ? first_channel
                                       : s_mesh_scan_channel + 1;
         }
         esp_err_t err = esp_wifi_set_channel(s_mesh_scan_channel,
