@@ -18,19 +18,32 @@ ESP-IoT-Bridge's Station-to-Ethernet mode uses IP forwarding with DHCP/NAT, rath
 
 ## ESP-NOW v2 Layer 2 Tunnel
 
-The alternative **Ethernet Downlink → ESP-NOW v2 Ethernet Layer 2 tunnel** mode connects the Ethernet ports of two ESP32 devices over an ESP-NOW radio link:
+The ESP-NOW v2 tunnel supports both a point-to-point link and a one-to-many star topology. In star mode, one hub connects to the central Ethernet LAN and multiple remotes connect individual wired devices or LAN segments:
 
 ```text
-Wired LAN/host  <---->  ESP32 + Ethernet  ~~~ ESP-NOW v2 ~~~  ESP32 + Ethernet  <---->  Wired LAN/host
+                           Central LAN
+                               |
+                        ESP32 + Ethernet
+                         ESP-NOW hub
+                         /    |    \
+                    ESP-NOW ESP-NOW ESP-NOW
+                      /       |       \
+                 Remote 1  Remote 2  Remote N
+                    |         |         |
+                 Ethernet  Ethernet  Ethernet
+                    |         |         |
+                  Device    Device    Device
 ```
 
-It transports complete Ethernet frames (up to 1518 bytes), including non-IP traffic, and fragments them across ESP-NOW v2 packets as needed. ESP-NOW is a low-throughput, best-effort radio link compared with Ethernet. This mode is designed for a two-device link, not a multi-peer mesh. It does not associate with a Wi-Fi access point, clone Ethernet MAC addresses, or provide IP routing, NAT, or DHCP. The W5500's hardware limitations on reception of some non-IP multicast frames also apply.
+It transports complete Ethernet frames (up to 1518 bytes), including non-IP traffic, and fragments them across ESP-NOW v2 packets as needed. In star mode, remotes send frames directly to the hub; the hub sends central-LAN frames by radio broadcast so all remotes can receive them. Each remote forwards received frames onto its Ethernet segment, where the destination device accepts matching frames. The hub periodically advertises itself, so the default remote image discovers the hub automatically without configuring per-device MAC addresses. For a fixed unicast remote-to-hub link, configure the hub's Wi-Fi MAC in that remote's `ESPNOW_L2_PEER_MAC` setting.
 
-Build both devices with the same channel in `idf.py menuconfig`. By default, the peer MAC is broadcast (`ff:ff:ff:ff:ff:ff`), which allows the same firmware image on both devices but accepts traffic from any ESP-NOW sender on that channel. For a dedicated unicast link, set each device's peer MAC to the other device's Wi-Fi MAC; the boot log prints the local MAC. This firmware does not configure ESP-NOW encryption, and unicast MAC filtering is not authentication; do not use the tunnel on an untrusted or sensitive network. Both devices must support ESP-NOW v2 and use the same channel.
+Use the **ESP-NOW hub** image on exactly one device and the **ESP-NOW remote** image on each other device. All devices must use the same ESP-NOW channel and support ESP-NOW v2. The hub broadcasts downstream traffic, so ESP-NOW is a low-throughput, best-effort radio link compared with Ethernet; airtime and throughput are shared by all remotes. This mode does not associate with a Wi-Fi access point, clone Ethernet MAC addresses, or provide IP routing, NAT, or DHCP. The W5500's hardware limitations on reception of some non-IP multicast frames also apply.
+
+The older point-to-point ESP-NOW image remains available for a two-device link. None of the tunnel modes configure ESP-NOW encryption; broadcast discovery and unicast MAC filtering are not authentication. Do not use the tunnel on an untrusted or sensitive network.
 
 ### Prebuilt ESP32-S3 firmware
 
-The release pipeline builds both ESP32-S3 + W5500 Layer 2 modes with ESP-IDF `v6.2-beta1` (the latest published 6.2 prerelease; the latest stable is 6.1.1) whenever a GitHub release is published. Download the [STA-to-Ethernet gateway image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin) or the [ESP-NOW v2 tunnel image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-esp32s3.bin), along with its `.sha256` file. A manual workflow run also builds both images as an artifact for pre-release testing. Each image includes the bootloader, partition table, OTA data, and application:
+The release pipeline builds the ESP32-S3 + W5500 images with ESP-IDF `v6.2-beta1` (the latest published 6.2 prerelease; the latest stable is 6.1.1) whenever a GitHub release is published. Download the [STA-to-Ethernet gateway image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin), the [ESP-NOW hub image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin), the [ESP-NOW remote image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin), or the [legacy point-to-point image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-esp32s3.bin), along with its `.sha256` file. A manual workflow run also builds all images as an artifact for pre-release testing. Each image includes the bootloader, partition table, OTA data, and application:
 
 ```bash
 sha256sum -c esp32-ethernet-l2-gateway-esp32s3.bin.sha256
@@ -39,7 +52,7 @@ python -m esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 esp32-ether
 
 Both full flash images overwrite NVS. After flashing the STA gateway image, connect to the serial console, run `set_sta <ssid> <password>`, then restart.
 
-For the ESP-NOW tunnel image, use the same flash command with `esp32-ethernet-espnow-v2-l2-esp32s3.bin`; no Wi-Fi AP credentials are needed. Verify it with `sha256sum -c esp32-ethernet-espnow-v2-l2-esp32s3.bin.sha256`.
+For ESP-NOW star mode, flash the hub image to one device and the remote image to each other device; no Wi-Fi AP credentials are needed. Verify the downloaded images with their matching `.sha256` files. The legacy point-to-point image is also available for two-device links.
 
 To build a Layer 2 mode for other supported boards, enable the corresponding option under **Ethernet Downlink** in `idf.py menuconfig`. The normal routed/NAT firmware remains the default build.
 

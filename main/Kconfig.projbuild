@@ -36,6 +36,22 @@ menu "Ethernet Downlink"
             Both devices must use the same channel and configure the other device's
             Wi-Fi MAC address, or leave the peer MAC as broadcast.
 
+    config ESPNOW_L2_HUB
+        bool "ESP-NOW Layer 2 hub (one-to-many)"
+        default n
+        depends on ESPNOW_L2_TUNNEL
+        help
+            Hub role for a star topology. The hub accepts frames from multiple
+            remote nodes and broadcasts Ethernet-side frames to all remotes.
+
+    config ESPNOW_L2_STAR_REMOTE
+        bool "ESP-NOW Layer 2 star remote"
+        default n
+        depends on ESPNOW_L2_TUNNEL && !ESPNOW_L2_HUB
+        help
+            Remote role for a star topology. With a broadcast peer MAC, it
+            discovers the hub from its ESP-NOW beacons.
+
     config ESPNOW_L2_CHANNEL
         int "ESP-NOW channel"
         default 1
@@ -43,7 +59,7 @@ menu "Ethernet Downlink"
         depends on ESPNOW_L2_TUNNEL
 
     config ESPNOW_L2_PEER_MAC
-        string "ESP-NOW peer Wi-Fi MAC address (broadcast by default)"
+        string "ESP-NOW peer/hub Wi-Fi MAC (broadcast learns hub in star mode)"
         default "ff:ff:ff:ff:ff:ff"
         depends on ESPNOW_L2_TUNNEL
 

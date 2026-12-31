@@ -65,6 +65,50 @@ jobs:
             (cd release && sha256sum esp32-ethernet-espnow-v2-l2-esp32s3.bin \
               > esp32-ethernet-espnow-v2-l2-esp32s3.bin.sha256)
 
+            idf.py -B build_release_s3_espnow_hub \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_hub \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_hub" \
+              set-target esp32s3
+            grep -Fxq 'CONFIG_ESPNOW_L2_HUB=y' sdkconfig.release.w5500_s3_espnow_hub
+            grep -Fxq 'CONFIG_ESPNOW_L2_TUNNEL=y' sdkconfig.release.w5500_s3_espnow_hub
+            grep -Fxq 'CONFIG_ETH_DOWNLINK_W5500=y' sdkconfig.release.w5500_s3_espnow_hub
+            idf.py -B build_release_s3_espnow_hub \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_hub \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_hub" \
+              build
+            esptool.py --chip esp32s3 merge_bin \
+              --flash_mode dio --flash_freq 40m --flash_size 4MB \
+              -o release/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin \
+              0x0 build_release_s3_espnow_hub/bootloader/bootloader.bin \
+              0x8000 build_release_s3_espnow_hub/partition_table/partition-table.bin \
+              0xf000 build_release_s3_espnow_hub/ota_data_initial.bin \
+              0x20000 build_release_s3_espnow_hub/esp32_eth_router.bin
+            test -s release/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin
+            (cd release && sha256sum esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin \
+              > esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin.sha256)
+
+            idf.py -B build_release_s3_espnow_remote \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_remote \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_remote" \
+              set-target esp32s3
+            grep -Fxq 'CONFIG_ESPNOW_L2_STAR_REMOTE=y' sdkconfig.release.w5500_s3_espnow_remote
+            grep -Fxq 'CONFIG_ESPNOW_L2_TUNNEL=y' sdkconfig.release.w5500_s3_espnow_remote
+            grep -Fxq 'CONFIG_ETH_DOWNLINK_W5500=y' sdkconfig.release.w5500_s3_espnow_remote
+            idf.py -B build_release_s3_espnow_remote \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_remote \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_remote" \
+              build
+            esptool.py --chip esp32s3 merge_bin \
+              --flash_mode dio --flash_freq 40m --flash_size 4MB \
+              -o release/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin \
+              0x0 build_release_s3_espnow_remote/bootloader/bootloader.bin \
+              0x8000 build_release_s3_espnow_remote/partition_table/partition-table.bin \
+              0xf000 build_release_s3_espnow_remote/ota_data_initial.bin \
+              0x20000 build_release_s3_espnow_remote/esp32_eth_router.bin
+            test -s release/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin
+            (cd release && sha256sum esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin \
+              > esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin.sha256)
+
       - name: Upload firmware build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -83,5 +127,9 @@ jobs:
             release/esp32-ethernet-l2-gateway-esp32s3.bin.sha256 \
             release/esp32-ethernet-espnow-v2-l2-esp32s3.bin \
             release/esp32-ethernet-espnow-v2-l2-esp32s3.bin.sha256 \
+            release/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin \
+            release/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin.sha256 \
+            release/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin \
+            release/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin.sha256 \
             --clobber \
             --repo "$GITHUB_REPOSITORY"

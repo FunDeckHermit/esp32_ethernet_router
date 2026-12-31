@@ -33,6 +33,10 @@
 #define ESPNOW_L2_TX_TIMEOUT_MS 100
 #define ESPNOW_L2_TX_RETRIES 3
 #define ESPNOW_L2_REASSEMBLY_TIMEOUT_MS 250
+#define ESPNOW_L2_BEACON_INTERVAL_MS 500
+#define ESPNOW_L2_RX_CONTEXT_COUNT 8
+#define ESPNOW_L2_FRAME 0
+#define ESPNOW_L2_HUB_BEACON 1
 
 static const char *TAG = "espnow_l2";
 
@@ -40,6 +44,17 @@ typedef struct {
     uint8_t *buffer;
     uint16_t length;
 } espnow_l2_packet_t;
+
+typedef struct {
+    bool active;
+    uint8_t source[ESP_NOW_ETH_ALEN];
+    uint16_t sequence;
+    uint16_t frame_length;
+    uint8_t fragment_count;
+    uint8_t fragments_received;
+    TickType_t last_fragment;
+    uint8_t buffer[ESPNOW_L2_MAX_FRAME_LEN];
+} espnow_l2_rx_context_t;
 
 static esp_eth_handle_t s_eth_handle;
 static QueueHandle_t s_tx_queue;
@@ -50,16 +65,26 @@ static TaskHandle_t s_rx_task;
 static volatile bool s_ethernet_up;
 static volatile esp_now_send_status_t s_send_status;
 static uint8_t s_peer_mac[ESP_NOW_ETH_ALEN];
+static uint8_t s_tx_mac[ESP_NOW_ETH_ALEN];
 static uint8_t s_local_mac[ESP_NOW_ETH_ALEN];
 static uint16_t s_tx_sequence;
-static uint8_t s_reassembly[ESPNOW_L2_MAX_FRAME_LEN];
-static uint16_t s_rx_sequence;
-static uint16_t s_rx_frame_length;
-static uint8_t s_rx_fragment_count;
-static uint8_t s_rx_fragments_received;
-static TickType_t s_rx_last_fragment;
-static bool s_rx_active;
+static espnow_l2_rx_context_t s_rx_contexts[ESPNOW_L2_RX_CONTEXT_COUNT];
 static bool s_broadcast_peer;
+static bool s_tx_broadcast_peer;
+static bool s_peer_known;
+static portMUX_TYPE s_peer_lock = portMUX_INITIALIZER_UNLOCKED;
+
+#if CONFIG_ESPNOW_L2_HUB
+#define ESPNOW_L2_IS_HUB 1
+#else
+#define ESPNOW_L2_IS_HUB 0
+#endif
+
+#if CONFIG_ESPNOW_L2_STAR_REMOTE
+#define ESPNOW_L2_IS_STAR_REMOTE 1
+#else
+#define ESPNOW_L2_IS_STAR_REMOTE 0
+#endif
 
 static int hex_value(char c)
 {
@@ -107,6 +132,52 @@ static void write_be16(uint8_t *buffer, uint16_t value)
     buffer[1] = (uint8_t)value;
 }
 
+static bool copy_peer_mac(uint8_t mac[ESP_NOW_ETH_ALEN])
+{
+    bool known;
+    portENTER_CRITICAL(&s_peer_lock);
+    known = s_peer_known;
+    if (known) {
+        memcpy(mac, s_peer_mac, ESP_NOW_ETH_ALEN);
+    }
+    portEXIT_CRITICAL(&s_peer_lock);
+    return known;
+}
+
+static bool learn_star_hub(const uint8_t mac[ESP_NOW_ETH_ALEN])
+{
+#if ESPNOW_L2_IS_STAR_REMOTE
+    if (!s_broadcast_peer) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&s_peer_lock);
+    const bool already_known = s_peer_known;
+    const bool is_same_peer = already_known &&
+                              memcmp(s_peer_mac, mac, ESP_NOW_ETH_ALEN) == 0;
+    portEXIT_CRITICAL(&s_peer_lock);
+    if (already_known) {
+        return is_same_peer;
+    }
+
+    portENTER_CRITICAL(&s_peer_lock);
+    if (!s_peer_known) {
+        memcpy(s_peer_mac, mac, ESP_NOW_ETH_ALEN);
+        s_peer_known = true;
+    }
+    const bool learned_same_peer = memcmp(s_peer_mac, mac, ESP_NOW_ETH_ALEN) == 0;
+    portEXIT_CRITICAL(&s_peer_lock);
+    if (learned_same_peer) {
+        ESP_LOGI(TAG, "Discovered ESP-NOW hub %02x:%02x:%02x:%02x:%02x:%02x",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+    return learned_same_peer;
+#else
+    (void)mac;
+    return false;
+#endif
+}
+
 static void send_done_callback(const esp_now_send_info_t *tx_info,
                                esp_now_send_status_t status)
 {
@@ -117,9 +188,31 @@ static void send_done_callback(const esp_now_send_info_t *tx_info,
 
 static bool send_fragment(const uint8_t *data, size_t length)
 {
+    uint8_t peer_mac[ESP_NOW_ETH_ALEN];
+    if (ESPNOW_L2_IS_HUB) {
+        memcpy(peer_mac, s_tx_mac, sizeof(peer_mac));
+    } else if (ESPNOW_L2_IS_STAR_REMOTE) {
+        if (!copy_peer_mac(peer_mac)) {
+            return false;
+        }
+        if (!esp_now_is_peer_exist(peer_mac)) {
+            esp_now_peer_info_t peer = { 0 };
+            memcpy(peer.peer_addr, peer_mac, sizeof(peer.peer_addr));
+            peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
+            peer.ifidx = WIFI_IF_STA;
+            esp_err_t err = esp_now_add_peer(&peer);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "Could not add ESP-NOW hub peer: %s", esp_err_to_name(err));
+                return false;
+            }
+        }
+    } else {
+        memcpy(peer_mac, s_tx_mac, sizeof(peer_mac));
+    }
+
     for (int attempt = 0; attempt < ESPNOW_L2_TX_RETRIES; attempt++) {
         xSemaphoreTake(s_send_done, 0);
-        esp_err_t err = esp_now_send(s_peer_mac, data, length);
+        esp_err_t err = esp_now_send(peer_mac, data, length);
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "ESP-NOW send request failed: %s", esp_err_to_name(err));
             vTaskDelay(pdMS_TO_TICKS(10 * (attempt + 1)));
@@ -127,7 +220,7 @@ static bool send_fragment(const uint8_t *data, size_t length)
         }
 
         if (xSemaphoreTake(s_send_done, pdMS_TO_TICKS(ESPNOW_L2_TX_TIMEOUT_MS)) == pdTRUE) {
-            if (s_send_status == ESP_NOW_SEND_SUCCESS || s_broadcast_peer) {
+            if (s_send_status == ESP_NOW_SEND_SUCCESS || s_tx_broadcast_peer) {
                 return true;
             }
         }
@@ -136,15 +229,53 @@ static bool send_fragment(const uint8_t *data, size_t length)
     return false;
 }
 
+static void send_hub_beacon(void)
+{
+    uint8_t beacon[ESPNOW_L2_HEADER_LEN] = { 0 };
+    beacon[0] = 'E';
+    beacon[1] = 'L';
+    beacon[2] = 1;
+    beacon[9] = ESPNOW_L2_HUB_BEACON;
+    if (!send_fragment(beacon, sizeof(beacon))) {
+        ESP_LOGD(TAG, "ESP-NOW hub beacon send failed");
+    }
+}
+
 static void ethernet_to_espnow_task(void *arg)
 {
     (void)arg;
     espnow_l2_packet_t packet;
     uint8_t encoded[ESP_NOW_MAX_DATA_LEN_V2];
+    TickType_t next_beacon = xTaskGetTickCount();
 
     while (true) {
-        if (xQueueReceive(s_tx_queue, &packet, portMAX_DELAY) != pdTRUE) {
+        TickType_t wait = portMAX_DELAY;
+        if (ESPNOW_L2_IS_HUB) {
+            const TickType_t now = xTaskGetTickCount();
+            if (now >= next_beacon) {
+                send_hub_beacon();
+                next_beacon = xTaskGetTickCount() +
+                              pdMS_TO_TICKS(ESPNOW_L2_BEACON_INTERVAL_MS);
+            } else {
+                wait = next_beacon - now;
+            }
+        }
+        if (xQueueReceive(s_tx_queue, &packet, wait) != pdTRUE) {
             continue;
+        }
+
+        if (ESPNOW_L2_IS_STAR_REMOTE) {
+            uint8_t peer_mac[ESP_NOW_ETH_ALEN];
+            int waits = 0;
+            while (!copy_peer_mac(peer_mac) && waits < 50) {
+                vTaskDelay(pdMS_TO_TICKS(100));
+                waits++;
+            }
+            if (!copy_peer_mac(peer_mac)) {
+                ESP_LOGW(TAG, "No ESP-NOW hub discovered; dropping Ethernet frame");
+                free(packet.buffer);
+                continue;
+            }
         }
 
         const uint16_t sequence = s_tx_sequence++;
@@ -164,7 +295,7 @@ static void ethernet_to_espnow_task(void *arg)
             write_be16(encoded + 5, packet.length);
             encoded[7] = fragment;
             encoded[8] = fragments;
-            encoded[9] = 0;
+            encoded[9] = ESPNOW_L2_FRAME;
             memcpy(encoded + ESPNOW_L2_HEADER_LEN, packet.buffer + offset, chunk);
 
             if (!send_fragment(encoded, ESPNOW_L2_HEADER_LEN + chunk)) {
@@ -198,6 +329,73 @@ static void espnow_to_ethernet_task(void *arg)
     }
 }
 
+static espnow_l2_rx_context_t *find_rx_context(const uint8_t source[ESP_NOW_ETH_ALEN],
+                                               uint16_t sequence,
+                                               uint16_t frame_length,
+                                               uint8_t fragment_count,
+                                               uint8_t fragment,
+                                               TickType_t now)
+{
+    espnow_l2_rx_context_t *available = NULL;
+    for (size_t i = 0; i < ESPNOW_L2_RX_CONTEXT_COUNT; i++) {
+        espnow_l2_rx_context_t *context = &s_rx_contexts[i];
+        if (context->active &&
+            now - context->last_fragment > pdMS_TO_TICKS(ESPNOW_L2_REASSEMBLY_TIMEOUT_MS)) {
+            context->active = false;
+        }
+        if (!context->active) {
+            if (available == NULL) {
+                available = context;
+            }
+            continue;
+        }
+        if (memcmp(context->source, source, ESP_NOW_ETH_ALEN) != 0 ||
+            context->sequence != sequence) {
+            continue;
+        }
+        if (context->frame_length == frame_length &&
+            context->fragment_count == fragment_count) {
+            return context;
+        }
+        if (fragment != 0) {
+            return NULL;
+        }
+        context->active = false;
+        available = context;
+    }
+
+    if (fragment != 0 || available == NULL) {
+        return NULL;
+    }
+    memset(available, 0, sizeof(*available));
+    available->active = true;
+    memcpy(available->source, source, ESP_NOW_ETH_ALEN);
+    available->sequence = sequence;
+    available->frame_length = frame_length;
+    available->fragment_count = fragment_count;
+    return available;
+}
+
+static bool accept_data_source(const uint8_t source[ESP_NOW_ETH_ALEN])
+{
+#if ESPNOW_L2_IS_HUB
+    (void)source;
+    return true;
+#elif ESPNOW_L2_IS_STAR_REMOTE
+    uint8_t peer[ESP_NOW_ETH_ALEN];
+    bool known = copy_peer_mac(peer);
+    if (!known && s_broadcast_peer) {
+        if (!learn_star_hub(source)) {
+            return false;
+        }
+        known = copy_peer_mac(peer);
+    }
+    return known && memcmp(source, peer, ESP_NOW_ETH_ALEN) == 0;
+#else
+    return s_broadcast_peer || memcmp(source, s_peer_mac, ESP_NOW_ETH_ALEN) == 0;
+#endif
+}
+
 static void receive_callback(const esp_now_recv_info_t *info,
                              const uint8_t *data,
                              int data_length)
@@ -206,11 +404,20 @@ static void receive_callback(const esp_now_recv_info_t *info,
         data_length < ESPNOW_L2_HEADER_LEN) {
         return;
     }
-    if (!s_broadcast_peer && memcmp(info->src_addr, s_peer_mac, ESP_NOW_ETH_ALEN) != 0) {
+    if (memcmp(info->src_addr, s_local_mac, ESP_NOW_ETH_ALEN) == 0 ||
+        data[0] != 'E' || data[1] != 'L' || data[2] != 1) {
         return;
     }
-    if (memcmp(info->src_addr, s_local_mac, ESP_NOW_ETH_ALEN) == 0 ||
-        data[0] != 'E' || data[1] != 'L' || data[2] != 1 || data[9] != 0) {
+
+    if (data[9] == ESPNOW_L2_HUB_BEACON) {
+#if ESPNOW_L2_IS_STAR_REMOTE
+        if (data_length == ESPNOW_L2_HEADER_LEN && s_broadcast_peer) {
+            learn_star_hub(info->src_addr);
+        }
+#endif
+        return;
+    }
+    if (data[9] != ESPNOW_L2_FRAME) {
         return;
     }
 
@@ -233,65 +440,58 @@ static void receive_callback(const esp_now_recv_info_t *info,
     if (data_length != ESPNOW_L2_HEADER_LEN + expected_length) {
         return;
     }
+    if (!accept_data_source(info->src_addr)) {
+        return;
+    }
 
     const TickType_t now = xTaskGetTickCount();
-    const bool same_frame = s_rx_active && sequence == s_rx_sequence &&
-                            frame_length == s_rx_frame_length &&
-                            fragment_count == s_rx_fragment_count &&
-                            now - s_rx_last_fragment <=
-                                pdMS_TO_TICKS(ESPNOW_L2_REASSEMBLY_TIMEOUT_MS);
-    if (!same_frame) {
-        if (fragment != 0) {
-            s_rx_active = false;
-            return;
-        }
-        s_rx_active = true;
-        s_rx_sequence = sequence;
-        s_rx_frame_length = frame_length;
-        s_rx_fragment_count = fragment_count;
-        s_rx_fragments_received = 0;
+    espnow_l2_rx_context_t *context =
+        find_rx_context(info->src_addr, sequence, frame_length,
+                        fragment_count, fragment, now);
+    if (context == NULL) {
+        return;
     }
 
     const uint8_t fragment_bit = (uint8_t)(1U << fragment);
-    if (s_rx_fragments_received & fragment_bit) {
-        if (memcmp(s_reassembly + offset, data + ESPNOW_L2_HEADER_LEN,
+    if (context->fragments_received & fragment_bit) {
+        if (memcmp(context->buffer + offset, data + ESPNOW_L2_HEADER_LEN,
                    expected_length) != 0) {
-            s_rx_active = false;
+            context->active = false;
         } else {
-            s_rx_last_fragment = now;
+            context->last_fragment = now;
         }
         return;
     }
-    memcpy(s_reassembly + offset, data + ESPNOW_L2_HEADER_LEN, expected_length);
-    s_rx_fragments_received |= fragment_bit;
-    s_rx_last_fragment = now;
+    memcpy(context->buffer + offset, data + ESPNOW_L2_HEADER_LEN, expected_length);
+    context->fragments_received |= fragment_bit;
+    context->last_fragment = now;
 
     const uint8_t all_fragments = (uint8_t)((1U << fragment_count) - 1U);
-    if (s_rx_fragments_received != all_fragments) {
+    if (context->fragments_received != all_fragments) {
         return;
     }
 
-    uint8_t *frame = malloc(s_rx_frame_length);
+    uint8_t *frame = malloc(context->frame_length);
     if (frame == NULL) {
         ESP_LOGW(TAG, "No memory for received Ethernet frame");
-        s_rx_active = false;
+        context->active = false;
         return;
     }
-    memcpy(frame, s_reassembly, s_rx_frame_length);
+    memcpy(frame, context->buffer, context->frame_length);
     espnow_l2_packet_t packet = {
         .buffer = frame,
-        .length = s_rx_frame_length,
+        .length = context->frame_length,
     };
     if (s_rx_queue == NULL) {
         free(frame);
-        s_rx_active = false;
+        context->active = false;
         return;
     }
     if (xQueueSend(s_rx_queue, &packet, 0) != pdTRUE) {
         ESP_LOGW(TAG, "ESP-NOW-to-Ethernet queue full; dropping frame");
         free(frame);
     }
-    s_rx_active = false;
+    context->active = false;
 }
 
 esp_err_t eth_espnow_l2_tunnel_eth_input(esp_eth_handle_t eth_handle,
@@ -328,13 +528,26 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
     if (eth_handle == NULL || s_tx_queue != NULL) {
         return ESP_ERR_INVALID_STATE;
     }
+#if ESPNOW_L2_IS_HUB
+    memset(s_peer_mac, 0xff, sizeof(s_peer_mac));
+#else
     if (!parse_peer_mac(CONFIG_ESPNOW_L2_PEER_MAC, s_peer_mac)) {
         ESP_LOGE(TAG, "Invalid ESP-NOW peer MAC: %s", CONFIG_ESPNOW_L2_PEER_MAC);
         return ESP_ERR_INVALID_ARG;
     }
+#endif
     s_broadcast_peer = (s_peer_mac[0] == 0xff && s_peer_mac[1] == 0xff &&
                         s_peer_mac[2] == 0xff && s_peer_mac[3] == 0xff &&
                         s_peer_mac[4] == 0xff && s_peer_mac[5] == 0xff);
+#if ESPNOW_L2_IS_HUB
+    memcpy(s_tx_mac, s_peer_mac, sizeof(s_tx_mac));
+    s_tx_broadcast_peer = true;
+    s_peer_known = false;
+#else
+    memcpy(s_tx_mac, s_peer_mac, sizeof(s_tx_mac));
+    s_tx_broadcast_peer = s_broadcast_peer && !ESPNOW_L2_IS_STAR_REMOTE;
+    s_peer_known = !s_broadcast_peer;
+#endif
 
     esp_err_t err = esp_wifi_set_channel(CONFIG_ESPNOW_L2_CHANNEL, WIFI_SECOND_CHAN_NONE);
     if (err != ESP_OK) {
@@ -358,13 +571,21 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
     }
 
     esp_now_peer_info_t peer = { 0 };
-    memcpy(peer.peer_addr, s_peer_mac, sizeof(peer.peer_addr));
-    peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
-    peer.ifidx = WIFI_IF_STA;
-    err = esp_now_add_peer(&peer);
-    if (err != ESP_OK) {
-        esp_now_deinit();
-        return err;
+    const bool add_peer = ESPNOW_L2_IS_HUB ||
+                          !(ESPNOW_L2_IS_STAR_REMOTE && s_broadcast_peer);
+    if (add_peer) {
+        if (ESPNOW_L2_IS_HUB) {
+            memset(peer.peer_addr, 0xff, sizeof(peer.peer_addr));
+        } else {
+            memcpy(peer.peer_addr, s_peer_mac, sizeof(peer.peer_addr));
+        }
+        peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
+        peer.ifidx = WIFI_IF_STA;
+        err = esp_now_add_peer(&peer);
+        if (err != ESP_OK) {
+            esp_now_deinit();
+            return err;
+        }
     }
     err = esp_eth_ioctl(eth_handle, ETH_CMD_S_PROMISCUOUS, (void *)true);
     if (err != ESP_OK) {
@@ -407,10 +628,18 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
         goto init_failed;
     }
 
-    ESP_LOGI(TAG, "ESP-NOW v%lu Layer 2 tunnel on channel %d, peer %02x:%02x:%02x:%02x:%02x:%02x",
-             (unsigned long)version, CONFIG_ESPNOW_L2_CHANNEL,
+    ESP_LOGI(TAG, "ESP-NOW v%lu Layer 2 tunnel on channel %d",
+             (unsigned long)version, CONFIG_ESPNOW_L2_CHANNEL);
+#if ESPNOW_L2_IS_HUB
+    ESP_LOGI(TAG, "Hub role: accepting remote nodes and broadcasting Ethernet frames");
+#elif ESPNOW_L2_IS_STAR_REMOTE
+    ESP_LOGI(TAG, "Star remote role: %s",
+             s_broadcast_peer ? "waiting to discover hub" : "using configured hub peer");
+#else
+    ESP_LOGI(TAG, "Peer MAC: %02x:%02x:%02x:%02x:%02x:%02x",
              s_peer_mac[0], s_peer_mac[1], s_peer_mac[2],
              s_peer_mac[3], s_peer_mac[4], s_peer_mac[5]);
+#endif
     ESP_LOGI(TAG, "Local Wi-Fi MAC: %02x:%02x:%02x:%02x:%02x:%02x",
              s_local_mac[0], s_local_mac[1], s_local_mac[2],
              s_local_mac[3], s_local_mac[4], s_local_mac[5]);

@@ -1,0 +1,5 @@
+# Build a remote side of a one-to-many raw Ethernet Layer 2 tunnel.
+CONFIG_ESPNOW_L2_TUNNEL=y
+CONFIG_ESPNOW_L2_STAR_REMOTE=y
+CONFIG_ESPNOW_L2_CHANNEL=1
+CONFIG_ESPNOW_L2_PEER_MAC="ff:ff:ff:ff:ff:ff"
