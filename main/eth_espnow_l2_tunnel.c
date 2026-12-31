@@ -46,6 +46,9 @@
 #ifndef CONFIG_ESPNOW_L2_HUB_WEB_UI
 #define CONFIG_ESPNOW_L2_HUB_WEB_UI 0
 #endif
+#ifndef CONFIG_ESPNOW_L2_MESH
+#define CONFIG_ESPNOW_L2_MESH 0
+#endif
 
 #define ESPNOW_L2_QUEUE_LENGTH 12
 #define ESPNOW_L2_CONTROL_QUEUE_LENGTH 4
@@ -60,6 +63,10 @@
 #define ESPNOW_L2_REASSEMBLY_TIMEOUT_MS 250
 #define ESPNOW_L2_BEACON_INTERVAL_MS 500
 #define ESPNOW_L2_RX_CONTEXT_COUNT 8
+#define ESPNOW_L2_MESH_HEADER_LEN 9
+#define ESPNOW_L2_MESH_MAX_HOPS 4
+#define ESPNOW_L2_MESH_SEEN_COUNT 64
+#define ESPNOW_L2_MESH_SEEN_TIMEOUT_MS 5000
 #define ESPNOW_L2_PAIR_WINDOW_MS 60000
 #define ESPNOW_L2_PAIR_BEACON_TIMEOUT_MS 1500
 #define ESPNOW_L2_PAIR_REQUEST_INTERVAL_MS 500
@@ -76,12 +83,16 @@
 #define ESPNOW_L2_NVS_REMOTE_LIST "remote_macs"
 #define ESPNOW_L2_NVS_REMOTE_PAIRED "remote_paired"
 #define ESPNOW_L2_NVS_HUB_MAC "hub_mac"
+#define ESPNOW_L2_MAX_WIRE_LEN \
+    (ESPNOW_L2_MAX_FRAME_LEN + ESPNOW_L2_MESH_HEADER_LEN)
 
 static const char *TAG = "espnow_l2";
 
 typedef struct {
     uint8_t *buffer;
     uint16_t length;
+    uint16_t mesh_sequence;
+    bool mesh_relay;
 } espnow_l2_packet_t;
 
 typedef struct {
@@ -93,8 +104,15 @@ typedef struct {
     uint8_t fragments_received;
     bool encrypted;
     TickType_t last_fragment;
-    uint8_t buffer[ESPNOW_L2_MAX_FRAME_LEN];
+    uint8_t buffer[ESPNOW_L2_MAX_WIRE_LEN];
 } espnow_l2_rx_context_t;
+
+typedef struct {
+    bool active;
+    uint8_t origin[ESP_NOW_ETH_ALEN];
+    uint16_t sequence;
+    TickType_t seen_at;
+} espnow_l2_mesh_seen_t;
 
 typedef struct {
     uint8_t destination[ESP_NOW_ETH_ALEN];
@@ -125,7 +143,11 @@ static uint8_t s_peer_mac[ESP_NOW_ETH_ALEN];
 static uint8_t s_tx_mac[ESP_NOW_ETH_ALEN];
 static uint8_t s_local_mac[ESP_NOW_ETH_ALEN];
 static uint16_t s_tx_sequence;
+static uint16_t s_mesh_sequence;
 static espnow_l2_rx_context_t s_rx_contexts[ESPNOW_L2_RX_CONTEXT_COUNT];
+static espnow_l2_mesh_seen_t s_mesh_seen[ESPNOW_L2_MESH_SEEN_COUNT];
+static size_t s_mesh_seen_next;
+static portMUX_TYPE s_mesh_seen_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool s_broadcast_peer;
 static bool s_tx_broadcast_peer;
 static bool s_peer_known;
@@ -166,6 +188,12 @@ static bool copy_security_tx_key(const uint8_t mac[ESP_NOW_ETH_ALEN],
 #define ESPNOW_L2_IS_STAR_REMOTE 1
 #else
 #define ESPNOW_L2_IS_STAR_REMOTE 0
+#endif
+
+#if CONFIG_ESPNOW_L2_MESH
+#define ESPNOW_L2_IS_MESH 1
+#else
+#define ESPNOW_L2_IS_MESH 0
 #endif
 
 static int hex_value(char c)
@@ -739,6 +767,86 @@ static void send_done_callback(const esp_now_send_info_t *tx_info,
     xSemaphoreGive(s_send_done);
 }
 
+#if ESPNOW_L2_IS_MESH
+static bool mesh_frame_seen(const uint8_t origin[ESP_NOW_ETH_ALEN],
+                            uint16_t sequence)
+{
+    const TickType_t now = xTaskGetTickCount();
+    bool duplicate = false;
+    portENTER_CRITICAL(&s_mesh_seen_lock);
+    for (size_t i = 0; i < ESPNOW_L2_MESH_SEEN_COUNT; i++) {
+        espnow_l2_mesh_seen_t *entry = &s_mesh_seen[i];
+        if (entry->active &&
+            now - entry->seen_at <= pdMS_TO_TICKS(ESPNOW_L2_MESH_SEEN_TIMEOUT_MS) &&
+            entry->sequence == sequence &&
+            memcmp(entry->origin, origin, ESP_NOW_ETH_ALEN) == 0) {
+            duplicate = true;
+            break;
+        }
+    }
+    if (!duplicate) {
+        espnow_l2_mesh_seen_t *entry =
+            &s_mesh_seen[s_mesh_seen_next++ % ESPNOW_L2_MESH_SEEN_COUNT];
+        entry->active = true;
+        memcpy(entry->origin, origin, ESP_NOW_ETH_ALEN);
+        entry->sequence = sequence;
+        entry->seen_at = now;
+    }
+    portEXIT_CRITICAL(&s_mesh_seen_lock);
+    return duplicate;
+}
+
+static uint16_t outgoing_payload_length(const espnow_l2_packet_t *packet)
+{
+    return packet->length + (packet->mesh_relay ? 0 : ESPNOW_L2_MESH_HEADER_LEN);
+}
+
+static void copy_outgoing_payload(const espnow_l2_packet_t *packet,
+                                  uint16_t offset,
+                                  uint16_t length,
+                                  uint8_t *destination)
+{
+    if (packet->mesh_relay) {
+        memcpy(destination, packet->buffer + offset, length);
+        return;
+    }
+
+    uint8_t header[ESPNOW_L2_MESH_HEADER_LEN];
+    memcpy(header, s_local_mac, ESP_NOW_ETH_ALEN);
+    write_be16(header + ESP_NOW_ETH_ALEN, packet->mesh_sequence);
+    header[ESPNOW_L2_MESH_HEADER_LEN - 1] = 1;
+    const uint16_t header_remaining =
+        offset < ESPNOW_L2_MESH_HEADER_LEN
+            ? ESPNOW_L2_MESH_HEADER_LEN - offset
+            : 0;
+    const uint16_t header_copy = length < header_remaining ? length : header_remaining;
+    if (header_copy > 0) {
+        memcpy(destination, header + offset, header_copy);
+    }
+    if (header_copy < length) {
+        const uint16_t frame_offset =
+            offset + header_copy > ESPNOW_L2_MESH_HEADER_LEN
+                ? offset + header_copy - ESPNOW_L2_MESH_HEADER_LEN
+                : 0;
+        memcpy(destination + header_copy, packet->buffer + frame_offset,
+               length - header_copy);
+    }
+}
+#else
+static uint16_t outgoing_payload_length(const espnow_l2_packet_t *packet)
+{
+    return packet->length;
+}
+
+static void copy_outgoing_payload(const espnow_l2_packet_t *packet,
+                                  uint16_t offset,
+                                  uint16_t length,
+                                  uint8_t *destination)
+{
+    memcpy(destination, packet->buffer + offset, length);
+}
+#endif
+
 static bool send_fragment_to_peer(const uint8_t peer_mac[ESP_NOW_ETH_ALEN],
                                  const uint8_t *data,
                                  size_t length)
@@ -782,6 +890,10 @@ static bool send_fragment(const uint8_t *data, size_t length)
     uint8_t peer_mac[ESP_NOW_ETH_ALEN];
     if (ESPNOW_L2_IS_HUB) {
         memcpy(peer_mac, s_tx_mac, sizeof(peer_mac));
+#if ESPNOW_L2_IS_STAR_REMOTE && ESPNOW_L2_IS_MESH
+    } else if (ESPNOW_L2_IS_STAR_REMOTE) {
+        memset(peer_mac, 0xff, sizeof(peer_mac));
+#endif
     } else if (ESPNOW_L2_IS_STAR_REMOTE) {
         if (!copy_peer_mac(peer_mac)) {
             return false;
@@ -794,13 +906,34 @@ static bool send_fragment(const uint8_t *data, size_t length)
 
 static void send_hub_beacon(void)
 {
-    uint8_t beacon[ESPNOW_L2_HEADER_LEN] = { 0 };
+#if ESPNOW_L2_IS_MESH && ESPNOW_L2_IS_STAR_REMOTE
+    uint8_t hub_mac[ESP_NOW_ETH_ALEN];
+    if (!copy_peer_mac(hub_mac)) {
+        return;
+    }
+#endif
+    uint8_t beacon[ESPNOW_L2_HEADER_LEN +
+                   (ESPNOW_L2_IS_MESH ? ESP_NOW_ETH_ALEN : 0)] = { 0 };
     beacon[0] = 'E';
     beacon[1] = 'L';
     beacon[2] = 1;
+#if ESPNOW_L2_IS_HUB
     beacon[3] = (pairing_window_is_open() ? 1U : 0U) |
                 (pairing_is_required() ? 2U : 0U) |
                 (data_encryption_is_required() ? 4U : 0U);
+#else
+    portENTER_CRITICAL(&s_peer_lock);
+    beacon[3] = (s_hub_pairing_open ? 1U : 0U) |
+                (s_pairing_required ? 2U : 0U) |
+                (s_data_encryption_required ? 4U : 0U);
+#if ESPNOW_L2_IS_MESH
+    memcpy(beacon + ESPNOW_L2_HEADER_LEN, hub_mac, ESP_NOW_ETH_ALEN);
+#endif
+    portEXIT_CRITICAL(&s_peer_lock);
+#endif
+#if ESPNOW_L2_IS_MESH && ESPNOW_L2_IS_HUB
+    memcpy(beacon + ESPNOW_L2_HEADER_LEN, s_local_mac, ESP_NOW_ETH_ALEN);
+#endif
     beacon[9] = ESPNOW_L2_HUB_BEACON;
     if (!send_fragment(beacon, sizeof(beacon))) {
         ESP_LOGD(TAG, "ESP-NOW hub beacon send failed");
@@ -862,10 +995,16 @@ static void send_key_hellos(void)
         send_key_hello(remotes[i]);
     }
 #else
+#if ESPNOW_L2_IS_STAR_REMOTE && ESPNOW_L2_IS_MESH
+    uint8_t broadcast[ESP_NOW_ETH_ALEN];
+    memset(broadcast, 0xff, sizeof(broadcast));
+    send_key_hello(broadcast);
+#else
     uint8_t peer[ESP_NOW_ETH_ALEN];
     if (copy_peer_mac(peer)) {
         send_key_hello(peer);
     }
+#endif
 #endif
 }
 
@@ -874,16 +1013,18 @@ static bool send_encrypted_frame_to_peer(const uint8_t destination[ESP_NOW_ETH_A
                                          uint8_t encoded[ESP_NOW_MAX_DATA_LEN_V2])
 {
     const uint16_t sequence = s_tx_sequence++;
+    const uint16_t wire_length = outgoing_payload_length(packet);
     const uint8_t fragments =
-        (uint8_t)((packet->length + ESPNOW_L2_ENCRYPTED_CHUNK_LEN - 1) /
+        (uint8_t)((wire_length + ESPNOW_L2_ENCRYPTED_CHUNK_LEN - 1) /
                   ESPNOW_L2_ENCRYPTED_CHUNK_LEN);
     for (uint8_t fragment = 0; fragment < fragments; fragment++) {
         const uint16_t offset = fragment * ESPNOW_L2_ENCRYPTED_CHUNK_LEN;
-        const uint16_t remaining = packet->length - offset;
+        const uint16_t remaining = wire_length - offset;
         const uint16_t chunk = remaining > ESPNOW_L2_ENCRYPTED_CHUNK_LEN
                                    ? ESPNOW_L2_ENCRYPTED_CHUNK_LEN
                                    : remaining;
         uint8_t key[32];
+        uint8_t plaintext[ESPNOW_L2_ENCRYPTED_CHUNK_LEN];
         uint64_t nonce;
         if (!copy_security_tx_key(destination, key, &nonce)) {
             ESP_LOGD(TAG, "No encrypted ESP-NOW session for peer");
@@ -894,15 +1035,17 @@ static bool send_encrypted_frame_to_peer(const uint8_t destination[ESP_NOW_ETH_A
         encoded[1] = 'L';
         encoded[2] = 1;
         write_be16(encoded + 3, sequence);
-        write_be16(encoded + 5, packet->length);
+        write_be16(encoded + 5, wire_length);
         encoded[7] = fragment;
         encoded[8] = fragments;
         encoded[9] = ESPNOW_L2_ENCRYPTED_FRAME;
         write_le64(encoded + ESPNOW_L2_HEADER_LEN, nonce);
+        copy_outgoing_payload(packet, offset, chunk, plaintext);
         esp_err_t err = esp_wireguard_link_encrypt(
             key, nonce, encoded, ESPNOW_L2_ENCRYPTED_HEADER_LEN,
-            packet->buffer + offset, chunk,
+            plaintext, chunk,
             encoded + ESPNOW_L2_ENCRYPTED_HEADER_LEN);
+        memset(plaintext, 0, sizeof(plaintext));
         memset(key, 0, sizeof(key));
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Could not encrypt ESP-NOW Ethernet frame: %s",
@@ -953,7 +1096,8 @@ static void ethernet_to_espnow_task(void *arg)
         persist_pairing_state();
         refresh_hub_pairing_policy();
         const TickType_t now = xTaskGetTickCount();
-        if (ESPNOW_L2_IS_HUB) {
+        if (ESPNOW_L2_IS_HUB ||
+            (ESPNOW_L2_IS_MESH && ESPNOW_L2_IS_STAR_REMOTE)) {
             if ((int32_t)(now - next_beacon) >= 0) {
                 send_hub_beacon();
                 next_beacon = xTaskGetTickCount() +
@@ -985,20 +1129,29 @@ static void ethernet_to_espnow_task(void *arg)
             continue;
         }
 
-        if (ESPNOW_L2_IS_STAR_REMOTE) {
+#if ESPNOW_L2_IS_STAR_REMOTE
+#if !ESPNOW_L2_IS_MESH
+        {
             uint8_t peer_mac[ESP_NOW_ETH_ALEN];
             if (!copy_peer_mac(peer_mac)) {
                 ESP_LOGW(TAG, "No ESP-NOW hub discovered; dropping Ethernet frame");
                 free(packet.buffer);
                 continue;
             }
-#if ESPNOW_L2_IS_STAR_REMOTE
-            if (pairing_is_required() && !remote_is_paired()) {
-                free(packet.buffer);
-                continue;
-            }
-#endif
         }
+#endif
+        if (pairing_is_required() && !remote_is_paired()) {
+            free(packet.buffer);
+            continue;
+        }
+#endif
+
+#if ESPNOW_L2_IS_MESH
+        if (!packet.mesh_relay) {
+            packet.mesh_sequence = s_mesh_sequence++;
+            (void)mesh_frame_seen(s_local_mac, packet.mesh_sequence);
+        }
+#endif
 
         if (data_encryption_is_required()) {
             if (!send_encrypted_frame(&packet, encoded)) {
@@ -1009,12 +1162,13 @@ static void ethernet_to_espnow_task(void *arg)
         }
 
         const uint16_t sequence = s_tx_sequence++;
+        const uint16_t wire_length = outgoing_payload_length(&packet);
         const uint8_t fragments =
-            (uint8_t)((packet.length + ESPNOW_L2_CHUNK_LEN - 1) / ESPNOW_L2_CHUNK_LEN);
+            (uint8_t)((wire_length + ESPNOW_L2_CHUNK_LEN - 1) / ESPNOW_L2_CHUNK_LEN);
         bool sent = true;
         for (uint8_t fragment = 0; fragment < fragments; fragment++) {
             const uint16_t offset = fragment * ESPNOW_L2_CHUNK_LEN;
-            const uint16_t remaining = packet.length - offset;
+            const uint16_t remaining = wire_length - offset;
             const uint16_t chunk = remaining > ESPNOW_L2_CHUNK_LEN
                                        ? ESPNOW_L2_CHUNK_LEN
                                        : remaining;
@@ -1022,11 +1176,12 @@ static void ethernet_to_espnow_task(void *arg)
             encoded[1] = 'L';
             encoded[2] = 1;
             write_be16(encoded + 3, sequence);
-            write_be16(encoded + 5, packet.length);
+            write_be16(encoded + 5, wire_length);
             encoded[7] = fragment;
             encoded[8] = fragments;
             encoded[9] = ESPNOW_L2_FRAME;
-            memcpy(encoded + ESPNOW_L2_HEADER_LEN, packet.buffer + offset, chunk);
+            copy_outgoing_payload(&packet, offset, chunk,
+                                  encoded + ESPNOW_L2_HEADER_LEN);
 
             if (!send_fragment(encoded, ESPNOW_L2_HEADER_LEN + chunk)) {
                 sent = false;
@@ -1117,6 +1272,9 @@ static bool accept_data_source(const uint8_t source[ESP_NOW_ETH_ALEN])
     }
     return authorize_remote(source);
 #elif ESPNOW_L2_IS_STAR_REMOTE
+#if ESPNOW_L2_IS_MESH
+    return !pairing_is_required() || remote_is_paired();
+#else
     uint8_t peer[ESP_NOW_ETH_ALEN];
     bool known = copy_peer_mac(peer);
     if (!known && s_broadcast_peer) {
@@ -1129,6 +1287,7 @@ static bool accept_data_source(const uint8_t source[ESP_NOW_ETH_ALEN])
         return false;
     }
     return !pairing_is_required() || remote_is_paired();
+#endif
 #else
     return s_broadcast_peer || memcmp(source, s_peer_mac, ESP_NOW_ETH_ALEN) == 0;
 #endif
@@ -1284,14 +1443,28 @@ static void receive_callback(const esp_now_recv_info_t *info,
 
     if (data[9] == ESPNOW_L2_HUB_BEACON) {
 #if ESPNOW_L2_IS_STAR_REMOTE
-        if (data_length == ESPNOW_L2_HEADER_LEN) {
+        if (data_length == ESPNOW_L2_HEADER_LEN +
+                           (ESPNOW_L2_IS_MESH ? ESP_NOW_ETH_ALEN : 0)) {
             uint8_t peer[ESP_NOW_ETH_ALEN];
+#if ESPNOW_L2_IS_MESH
+            const uint8_t *hub_mac = data + ESPNOW_L2_HEADER_LEN;
+            if ((hub_mac[0] & 1U) != 0) {
+                return;
+            }
+            bool known = copy_peer_mac(peer);
+            if (!known && s_broadcast_peer) {
+                learn_star_hub(hub_mac);
+                known = copy_peer_mac(peer);
+            }
+            if (known && memcmp(hub_mac, peer, ESP_NOW_ETH_ALEN) == 0) {
+#else
             bool known = copy_peer_mac(peer);
             if (!known && s_broadcast_peer) {
                 learn_star_hub(info->src_addr);
                 known = copy_peer_mac(peer);
             }
             if (known && memcmp(info->src_addr, peer, ESP_NOW_ETH_ALEN) == 0) {
+#endif
                 portENTER_CRITICAL(&s_peer_lock);
                 s_hub_pairing_open = (data[3] & 1U) != 0;
                 s_pairing_required = (data[3] & 2U) != 0;
@@ -1352,7 +1525,9 @@ static void receive_callback(const esp_now_recv_info_t *info,
         encrypted ? ESPNOW_L2_ENCRYPTED_CHUNK_LEN : ESPNOW_L2_CHUNK_LEN;
     const uint16_t header_length =
         encrypted ? ESPNOW_L2_ENCRYPTED_HEADER_LEN : ESPNOW_L2_HEADER_LEN;
-    if (frame_length < 14 || frame_length > ESPNOW_L2_MAX_FRAME_LEN ||
+    const uint16_t max_wire_length =
+        ESPNOW_L2_IS_MESH ? ESPNOW_L2_MAX_WIRE_LEN : ESPNOW_L2_MAX_FRAME_LEN;
+    if (frame_length < 14 || frame_length > max_wire_length ||
         fragment_count == 0 ||
         fragment_count != (frame_length + chunk_size - 1) / chunk_size ||
         fragment >= fragment_count) {
@@ -1430,6 +1605,59 @@ static void receive_callback(const esp_now_recv_info_t *info,
         return;
     }
     memcpy(frame, context->buffer, context->frame_length);
+#if ESPNOW_L2_IS_MESH
+    if (context->frame_length < ESPNOW_L2_MESH_HEADER_LEN + 14) {
+        free(frame);
+        context->active = false;
+        return;
+    }
+    const uint8_t *origin = frame;
+    const uint16_t origin_sequence =
+        read_be16(frame + ESP_NOW_ETH_ALEN);
+    const uint8_t hops = frame[ESPNOW_L2_MESH_HEADER_LEN - 1];
+    if (hops == 0 || hops > ESPNOW_L2_MESH_MAX_HOPS ||
+        mesh_frame_seen(origin, origin_sequence)) {
+        free(frame);
+        context->active = false;
+        return;
+    }
+
+    const uint16_t ethernet_length =
+        context->frame_length - ESPNOW_L2_MESH_HEADER_LEN;
+    uint8_t *ethernet_frame = malloc(ethernet_length);
+    if (ethernet_frame == NULL) {
+        ESP_LOGW(TAG, "No memory for received mesh Ethernet frame");
+        free(frame);
+        context->active = false;
+        return;
+    }
+    memcpy(ethernet_frame, frame + ESPNOW_L2_MESH_HEADER_LEN, ethernet_length);
+    espnow_l2_packet_t ethernet_packet = {
+        .buffer = ethernet_frame,
+        .length = ethernet_length,
+    };
+    if (s_rx_queue == NULL ||
+        xQueueSend(s_rx_queue, &ethernet_packet, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "ESP-NOW-to-Ethernet queue full; dropping mesh frame");
+        free(ethernet_frame);
+    }
+
+    if (hops < ESPNOW_L2_MESH_MAX_HOPS && s_tx_queue != NULL) {
+        frame[ESPNOW_L2_MESH_HEADER_LEN - 1] = hops + 1;
+        espnow_l2_packet_t relay_packet = {
+            .buffer = frame,
+            .length = context->frame_length,
+            .mesh_sequence = origin_sequence,
+            .mesh_relay = true,
+        };
+        if (xQueueSend(s_tx_queue, &relay_packet, 0) == pdTRUE) {
+            frame = NULL;
+        } else {
+            ESP_LOGW(TAG, "ESP-NOW mesh relay queue full; dropping frame");
+        }
+    }
+    free(frame);
+#else
     espnow_l2_packet_t packet = {
         .buffer = frame,
         .length = context->frame_length,
@@ -1443,6 +1671,7 @@ static void receive_callback(const esp_now_recv_info_t *info,
         ESP_LOGW(TAG, "ESP-NOW-to-Ethernet queue full; dropping frame");
         free(frame);
     }
+#endif
     context->active = false;
 }
 

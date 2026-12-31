@@ -18,7 +18,7 @@ ESP-IoT-Bridge's Station-to-Ethernet mode uses IP forwarding with DHCP/NAT, rath
 
 ## ESP-NOW v2 Layer 2 Tunnel
 
-The ESP-NOW v2 tunnel supports both a point-to-point link and a one-to-many star topology. In star mode, one hub connects to the central Ethernet LAN and multiple remotes connect individual wired devices or LAN segments:
+The ESP-NOW v2 tunnel supports a point-to-point link, a one-to-many star topology, and an optional relaying mesh. In star mode, one hub connects to the central Ethernet LAN and multiple remotes connect individual wired devices or LAN segments:
 
 ```text
                            Central LAN
@@ -39,14 +39,16 @@ It transports complete Ethernet frames (up to 1518 bytes), including non-IP traf
 
 Use the **ESP-NOW hub** image on exactly one device and the **ESP-NOW remote** image on each other device. All devices must use the same ESP-NOW channel and support ESP-NOW v2. The hub broadcasts downstream traffic, so ESP-NOW is a low-throughput, best-effort radio link compared with Ethernet; airtime and throughput are shared by all remotes. This mode does not associate with a Wi-Fi access point, clone Ethernet MAC addresses, or provide IP routing, NAT, or DHCP. The W5500's hardware limitations on reception of some non-IP multicast frames also apply.
 
-The older point-to-point ESP-NOW image remains available for a two-device link. Ethernet user frames are encrypted by default, per radio link, using ephemeral X25519 keys and the WireGuard library's BLAKE2s and ChaCha20-Poly1305 primitives. Setup traffic, including public-key exchange, remains unencrypted. This protects against passive capture of user frames, but does not authenticate peers against an active man-in-the-middle and is not an interoperable WireGuard tunnel. The hub UI can disable data encryption for the whole star network.
+The older point-to-point ESP-NOW image remains available for a two-device link. Ethernet user frames are encrypted by default, per radio link, using ephemeral X25519 keys and the WireGuard library's BLAKE2s and ChaCha20-Poly1305 primitives. Setup traffic, including public-key exchange, remains unencrypted. This protects against passive capture of user frames, but does not authenticate peers against an active man-in-the-middle and is not an interoperable WireGuard tunnel. The hub UI can disable data encryption for the whole star or mesh network.
+
+Mesh images enable frame flooding between hub and remote nodes that can hear one another directly or through relays. A short-lived origin/sequence cache suppresses loops and duplicates, and the hop counter prevents a frame from crossing more than four ESP-NOW links. Every hop decrypts and re-encrypts each frame with its neighbor's link key; user Ethernet data is never forwarded as plaintext while encryption is enabled. All mesh devices must use the mesh hub or mesh remote image and the same channel. Pair-button onboarding still requires the new node to be in direct radio range of the hub when it is paired; pairing control messages are not relayed.
 
 ### Hub remote access policy
 
 The hub supports **open** onboarding or **button pairing**. The hub web UI runs
 on the hub's Ethernet DHCP address on the central LAN; open `http://<hub-ip>/espnow`
 to choose the onboarding policy and enable or disable user-data encryption across
-the star network. Encryption is on by default. Open mode accepts any remote.
+the star or mesh network. Encryption is on by default. Open mode accepts any remote.
 In button-pairing mode,
 press the configured button on both the hub and new remote within the 60-second
 pairing window. The hub remembers paired remote MAC addresses in NVS, so they
@@ -61,7 +63,7 @@ joined/pairing state otherwise.
 
 ### Prebuilt ESP32-S3 firmware
 
-The release pipeline builds the ESP32-S3 + W5500 images with ESP-IDF `v6.2-beta1` (the latest published 6.2 prerelease; the latest stable is 6.1.1) whenever a GitHub release is published. Download the [STA-to-Ethernet gateway image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin), the [ESP-NOW hub image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin), the [ESP-NOW remote image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin), or the [legacy point-to-point image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-esp32s3.bin), along with its `.sha256` file. A manual workflow run also builds all images as an artifact for pre-release testing. Each image includes the bootloader, partition table, OTA data, and application:
+The release pipeline builds six ESP32-S3 + W5500 images with ESP-IDF `v6.2-beta1` (the latest published 6.2 prerelease; the latest stable is 6.1.1) whenever a GitHub release is published. Download the [STA-to-Ethernet gateway image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin), the [ESP-NOW hub image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin), the [ESP-NOW remote image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin), the [four-hop mesh hub image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-mesh-hub-esp32s3.bin), the [four-hop mesh remote image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-mesh-remote-esp32s3.bin), or the [legacy point-to-point image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-esp32s3.bin), along with its `.sha256` file. A manual workflow run also builds all images as an artifact for pre-release testing. Each image includes the bootloader, partition table, OTA data, and application:
 
 ```bash
 sha256sum -c esp32-ethernet-l2-gateway-esp32s3.bin.sha256
@@ -70,7 +72,7 @@ python -m esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 esp32-ether
 
 All four full-flash images overwrite NVS. After flashing the STA gateway image, connect to the serial console, run `set_sta <ssid> <password>`, then restart.
 
-For ESP-NOW star mode, flash the hub image to one device and the remote image to each other device; no Wi-Fi AP credentials are needed. Verify the downloaded images with their matching `.sha256` files. The legacy point-to-point image is also available for two-device links.
+For ESP-NOW star mode, flash the hub image to one device and the remote image to each other device. For mesh mode, use the mesh hub image for the wired root and the mesh remote image for every other node. No Wi-Fi AP credentials are needed. Verify the downloaded images with their matching `.sha256` files. The legacy point-to-point image is also available for two-device links.
 
 To build a Layer 2 mode for other supported boards, enable the corresponding option under **Ethernet Downlink** in `idf.py menuconfig`. The normal routed/NAT firmware remains the default build.
 

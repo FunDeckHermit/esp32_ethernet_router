@@ -109,17 +109,63 @@ jobs:
             (cd release && sha256sum esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin \
               > esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin.sha256)
 
+            idf.py -B build_release_s3_espnow_mesh_hub \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_mesh_hub \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_mesh_hub" \
+              set-target esp32s3
+            grep -Fxq 'CONFIG_ESPNOW_L2_HUB=y' sdkconfig.release.w5500_s3_espnow_mesh_hub
+            grep -Fxq 'CONFIG_ESPNOW_L2_MESH=y' sdkconfig.release.w5500_s3_espnow_mesh_hub
+            grep -Fxq 'CONFIG_ETH_DOWNLINK_W5500=y' sdkconfig.release.w5500_s3_espnow_mesh_hub
+            idf.py -B build_release_s3_espnow_mesh_hub \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_mesh_hub \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_mesh_hub" \
+              build
+            esptool.py --chip esp32s3 merge_bin \
+              --flash_mode dio --flash_freq 40m --flash_size 4MB \
+              -o release/esp32-ethernet-espnow-v2-l2-mesh-hub-esp32s3.bin \
+              0x0 build_release_s3_espnow_mesh_hub/bootloader/bootloader.bin \
+              0x8000 build_release_s3_espnow_mesh_hub/partition_table/partition-table.bin \
+              0xf000 build_release_s3_espnow_mesh_hub/ota_data_initial.bin \
+              0x20000 build_release_s3_espnow_mesh_hub/esp32_eth_router.bin
+            test -s release/esp32-ethernet-espnow-v2-l2-mesh-hub-esp32s3.bin
+            (cd release && sha256sum esp32-ethernet-espnow-v2-l2-mesh-hub-esp32s3.bin \
+              > esp32-ethernet-espnow-v2-l2-mesh-hub-esp32s3.bin.sha256)
+
+            idf.py -B build_release_s3_espnow_mesh_remote \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_mesh_remote \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_mesh_remote" \
+              set-target esp32s3
+            grep -Fxq 'CONFIG_ESPNOW_L2_STAR_REMOTE=y' sdkconfig.release.w5500_s3_espnow_mesh_remote
+            grep -Fxq 'CONFIG_ESPNOW_L2_MESH=y' sdkconfig.release.w5500_s3_espnow_mesh_remote
+            grep -Fxq 'CONFIG_ETH_DOWNLINK_W5500=y' sdkconfig.release.w5500_s3_espnow_mesh_remote
+            idf.py -B build_release_s3_espnow_mesh_remote \
+              -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_mesh_remote \
+              -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.w5500_s3;sdkconfig.defaults.w5500_s3_espnow_mesh_remote" \
+              build
+            esptool.py --chip esp32s3 merge_bin \
+              --flash_mode dio --flash_freq 40m --flash_size 4MB \
+              -o release/esp32-ethernet-espnow-v2-l2-mesh-remote-esp32s3.bin \
+              0x0 build_release_s3_espnow_mesh_remote/bootloader/bootloader.bin \
+              0x8000 build_release_s3_espnow_mesh_remote/partition_table/partition-table.bin \
+              0xf000 build_release_s3_espnow_mesh_remote/ota_data_initial.bin \
+              0x20000 build_release_s3_espnow_mesh_remote/esp32_eth_router.bin
+            test -s release/esp32-ethernet-espnow-v2-l2-mesh-remote-esp32s3.bin
+            (cd release && sha256sum esp32-ethernet-espnow-v2-l2-mesh-remote-esp32s3.bin \
+              > esp32-ethernet-espnow-v2-l2-mesh-remote-esp32s3.bin.sha256)
+
             cat > release/manifest.txt <<'EOF'
             ESP32-S3 + W5500 full-flash images (write each image at address 0x0):
             esp32-ethernet-l2-gateway-esp32s3.bin: Wi-Fi STA to Ethernet Layer 2 gateway
             esp32-ethernet-espnow-v2-l2-esp32s3.bin: ESP-NOW v2 point-to-point Layer 2 tunnel
             esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin: ESP-NOW v2 multi-remote hub
             esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin: ESP-NOW v2 multi-remote node
+            esp32-ethernet-espnow-v2-l2-mesh-hub-esp32s3.bin: ESP-NOW v2 encrypted Layer 2 mesh hub
+            esp32-ethernet-espnow-v2-l2-mesh-remote-esp32s3.bin: ESP-NOW v2 encrypted Layer 2 mesh remote (maximum four hops)
 
             Verify an image with its matching .sha256 file, then flash with:
             python -m esptool --chip esp32s3 -p PORT write_flash 0x0 IMAGE.bin
             EOF
-            test "$(find release -maxdepth 1 -type f -name '*.bin' | wc -l)" -eq 4
+            test "$(find release -maxdepth 1 -type f -name '*.bin' | wc -l)" -eq 6
             for checksum in release/*.bin.sha256; do
               (cd release && sha256sum -c "$(basename "$checksum")")
             done

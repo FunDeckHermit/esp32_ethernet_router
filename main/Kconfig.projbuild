@@ -60,6 +60,15 @@ menu "Ethernet Downlink"
             Remote role for a star topology. With a broadcast peer MAC, it
             discovers the hub from its ESP-NOW beacons.
 
+    config ESPNOW_L2_MESH
+        bool "Forward ESP-NOW Layer 2 traffic as a mesh (max 4 hops)"
+        default n
+        depends on ESPNOW_L2_TUNNEL && (ESPNOW_L2_HUB || ESPNOW_L2_STAR_REMOTE)
+        help
+            Relay encrypted Ethernet frames between nearby hub and remote nodes.
+            Configure one hub and all other devices as star remotes. Nodes flood
+            frames with duplicate suppression and a strict four-radio-hop limit.
+
     config ESPNOW_L2_PAIRING_REQUIRED
         bool "Require button pairing for ESP-NOW remotes"
         default n

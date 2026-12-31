@@ -9,6 +9,10 @@ sdkconfig.w5500_s3
 sdkconfig.wt32
 sdkconfig.release.w5500_s3
 sdkconfig.release.w5500_s3_espnow
+sdkconfig.release.w5500_s3_espnow_hub
+sdkconfig.release.w5500_s3_espnow_remote
+sdkconfig.release.w5500_s3_espnow_mesh_hub
+sdkconfig.release.w5500_s3_espnow_mesh_remote
 
 # Managed components (fetched by idf component manager)
 managed_components/
