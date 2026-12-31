@@ -5,12 +5,14 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
 #include "esp_eth.h"
 #include "esp_now.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_wireguard.h"
 #include "driver/gpio.h"
@@ -49,6 +51,30 @@
 #ifndef CONFIG_ESPNOW_L2_MESH
 #define CONFIG_ESPNOW_L2_MESH 0
 #endif
+#ifndef CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP
+#define CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP 0
+#endif
+#ifndef CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP_INTERVAL_SECONDS
+#define CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP_INTERVAL_SECONDS 30
+#endif
+
+#if CONFIG_ESPNOW_L2_HUB
+#define ESPNOW_L2_IS_HUB 1
+#else
+#define ESPNOW_L2_IS_HUB 0
+#endif
+
+#if CONFIG_ESPNOW_L2_STAR_REMOTE
+#define ESPNOW_L2_IS_STAR_REMOTE 1
+#else
+#define ESPNOW_L2_IS_STAR_REMOTE 0
+#endif
+
+#if CONFIG_ESPNOW_L2_MESH
+#define ESPNOW_L2_IS_MESH 1
+#else
+#define ESPNOW_L2_IS_MESH 0
+#endif
 
 #define ESPNOW_L2_QUEUE_LENGTH 12
 #define ESPNOW_L2_CONTROL_QUEUE_LENGTH 4
@@ -67,6 +93,15 @@
 #define ESPNOW_L2_MESH_MAX_HOPS 4
 #define ESPNOW_L2_MESH_SEEN_COUNT 64
 #define ESPNOW_L2_MESH_SEEN_TIMEOUT_MS 5000
+#define ESPNOW_L2_MESH_BEACON_LEN 42
+#define ESPNOW_L2_MESH_NEIGHBOR_COUNT 16
+#define ESPNOW_L2_MESH_ROUTE_COUNT 64
+#define ESPNOW_L2_MESH_NEIGHBOR_TIMEOUT_MS 2500
+#define ESPNOW_L2_MESH_ROUTE_TIMEOUT_MS 60000
+#define ESPNOW_L2_MESH_CHANNEL_SCAN_MS 600
+#define ESPNOW_L2_MESH_BEACON_INTERVAL_MS 500
+#define ESPNOW_L2_MESH_COORDINATOR_LEASE_MS 10000
+#define ESPNOW_L2_MESH_CHANNEL_ANNOUNCE_MS 5000
 #define ESPNOW_L2_PAIR_WINDOW_MS 60000
 #define ESPNOW_L2_PAIR_BEACON_TIMEOUT_MS 1500
 #define ESPNOW_L2_PAIR_REQUEST_INTERVAL_MS 500
@@ -93,6 +128,7 @@ typedef struct {
     uint16_t length;
     uint16_t mesh_sequence;
     bool mesh_relay;
+    uint8_t mesh_ingress[ESP_NOW_ETH_ALEN];
 } espnow_l2_packet_t;
 
 typedef struct {
@@ -113,6 +149,31 @@ typedef struct {
     uint16_t sequence;
     TickType_t seen_at;
 } espnow_l2_mesh_seen_t;
+
+#if ESPNOW_L2_IS_MESH
+typedef struct {
+    bool active;
+    uint8_t mac[ESP_NOW_ETH_ALEN];
+    uint8_t root_mac[ESP_NOW_ETH_ALEN];
+    uint8_t orchestrator_mac[ESP_NOW_ETH_ALEN];
+    uint8_t parent_mac[ESP_NOW_ETH_ALEN];
+    uint8_t layer;
+    uint8_t child_count;
+    int8_t rssi;
+    uint32_t node_online_seconds;
+    uint32_t coordinator_online_age;
+    uint8_t coordinator_lease_units;
+    bool root_gateway;
+    TickType_t last_seen;
+} espnow_l2_mesh_neighbor_t;
+
+typedef struct {
+    bool active;
+    uint8_t ethernet_mac[ESP_NOW_ETH_ALEN];
+    uint8_t next_hop[ESP_NOW_ETH_ALEN];
+    TickType_t last_seen;
+} espnow_l2_mesh_route_t;
+#endif
 
 typedef struct {
     uint8_t destination[ESP_NOW_ETH_ALEN];
@@ -145,6 +206,26 @@ static uint8_t s_local_mac[ESP_NOW_ETH_ALEN];
 static uint16_t s_tx_sequence;
 static uint16_t s_mesh_sequence;
 static espnow_l2_rx_context_t s_rx_contexts[ESPNOW_L2_RX_CONTEXT_COUNT];
+#if ESPNOW_L2_IS_MESH
+static espnow_l2_mesh_neighbor_t s_mesh_neighbors[ESPNOW_L2_MESH_NEIGHBOR_COUNT];
+static espnow_l2_mesh_route_t s_mesh_routes[ESPNOW_L2_MESH_ROUTE_COUNT];
+static portMUX_TYPE s_mesh_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_mesh_root_mac[ESP_NOW_ETH_ALEN];
+static uint8_t s_mesh_orchestrator_mac[ESP_NOW_ETH_ALEN];
+static uint8_t s_mesh_parent_mac[ESP_NOW_ETH_ALEN];
+static uint8_t s_mesh_layer = UINT8_MAX;
+static uint32_t s_mesh_coordinator_online_age;
+static int64_t s_mesh_coordinator_age_at_us;
+static TickType_t s_mesh_coordinator_lease_until;
+static uint8_t s_mesh_channel_switch_target;
+static TickType_t s_mesh_channel_switch_at;
+#if CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP
+static TickType_t s_mesh_next_channel_switch;
+#endif
+static uint8_t s_mesh_scan_channel;
+static TickType_t s_mesh_next_channel_scan;
+static int64_t s_mesh_root_connected_at_us;
+#endif
 static espnow_l2_mesh_seen_t s_mesh_seen[ESPNOW_L2_MESH_SEEN_COUNT];
 static size_t s_mesh_seen_next;
 static portMUX_TYPE s_mesh_seen_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -177,24 +258,9 @@ static bool s_pair_led_state;
 static bool copy_security_tx_key(const uint8_t mac[ESP_NOW_ETH_ALEN],
                                  uint8_t key[32],
                                  uint64_t *nonce);
-
-#if CONFIG_ESPNOW_L2_HUB
-#define ESPNOW_L2_IS_HUB 1
-#else
-#define ESPNOW_L2_IS_HUB 0
-#endif
-
-#if CONFIG_ESPNOW_L2_STAR_REMOTE
-#define ESPNOW_L2_IS_STAR_REMOTE 1
-#else
-#define ESPNOW_L2_IS_STAR_REMOTE 0
-#endif
-
-#if CONFIG_ESPNOW_L2_MESH
-#define ESPNOW_L2_IS_MESH 1
-#else
-#define ESPNOW_L2_IS_MESH 0
-#endif
+static bool send_fragment_to_peer(const uint8_t peer_mac[ESP_NOW_ETH_ALEN],
+                                  const uint8_t *data,
+                                  size_t length);
 
 static int hex_value(char c)
 {
@@ -242,6 +308,22 @@ static void write_be16(uint8_t *buffer, uint16_t value)
     buffer[1] = (uint8_t)value;
 }
 
+static uint32_t read_be32(const uint8_t *buffer)
+{
+    return ((uint32_t)buffer[0] << 24) |
+           ((uint32_t)buffer[1] << 16) |
+           ((uint32_t)buffer[2] << 8) |
+           (uint32_t)buffer[3];
+}
+
+static void write_be32(uint8_t *buffer, uint32_t value)
+{
+    buffer[0] = (uint8_t)(value >> 24);
+    buffer[1] = (uint8_t)(value >> 16);
+    buffer[2] = (uint8_t)(value >> 8);
+    buffer[3] = (uint8_t)value;
+}
+
 static uint64_t read_le64(const uint8_t *buffer)
 {
     uint64_t value = 0;
@@ -257,6 +339,597 @@ static void write_le64(uint8_t *buffer, uint64_t value)
         buffer[i] = (uint8_t)(value >> (8U * i));
     }
 }
+
+#if ESPNOW_L2_IS_MESH
+static bool mesh_mac_is_zero(const uint8_t mac[ESP_NOW_ETH_ALEN])
+{
+    static const uint8_t zero[ESP_NOW_ETH_ALEN] = { 0 };
+    return memcmp(mac, zero, sizeof(zero)) == 0;
+}
+
+static bool mesh_root_precedes(const uint8_t candidate[ESP_NOW_ETH_ALEN],
+                               uint32_t candidate_age,
+                               const uint8_t current[ESP_NOW_ETH_ALEN],
+                               uint32_t current_age)
+{
+    if (mesh_mac_is_zero(current)) {
+        return !mesh_mac_is_zero(candidate);
+    }
+    if (candidate_age != current_age) {
+        return candidate_age > current_age;
+    }
+    return memcmp(candidate, current, ESP_NOW_ETH_ALEN) < 0;
+}
+
+static uint32_t mesh_current_coordinator_age(TickType_t now)
+{
+    (void)now;
+    uint32_t age = s_mesh_coordinator_online_age;
+    if (!mesh_mac_is_zero(s_mesh_orchestrator_mac)) {
+        age += (uint32_t)((esp_timer_get_time() -
+                           s_mesh_coordinator_age_at_us) / 100000);
+    }
+    return age;
+}
+
+static uint32_t mesh_own_root_age(TickType_t now)
+{
+    (void)now;
+    return (uint32_t)((esp_timer_get_time() - s_mesh_root_connected_at_us) /
+                      100000);
+}
+
+static bool mesh_is_local_coordinator(void)
+{
+    bool is_coordinator;
+    portENTER_CRITICAL(&s_mesh_lock);
+    is_coordinator =
+        memcmp(s_mesh_orchestrator_mac, s_local_mac, ESP_NOW_ETH_ALEN) == 0;
+    portEXIT_CRITICAL(&s_mesh_lock);
+    return is_coordinator;
+}
+
+static bool mesh_accept_policy_from_peer(
+    const uint8_t source[ESP_NOW_ETH_ALEN])
+{
+    bool accepted;
+    portENTER_CRITICAL(&s_mesh_lock);
+    accepted =
+        memcmp(source, s_mesh_orchestrator_mac, ESP_NOW_ETH_ALEN) == 0 ||
+        memcmp(source, s_mesh_parent_mac, ESP_NOW_ETH_ALEN) == 0;
+    portEXIT_CRITICAL(&s_mesh_lock);
+    return accepted;
+}
+
+static void mesh_learn_route(const uint8_t ethernet_mac[ESP_NOW_ETH_ALEN],
+                             const uint8_t next_hop[ESP_NOW_ETH_ALEN])
+{
+    if ((ethernet_mac[0] & 1U) != 0 || mesh_mac_is_zero(ethernet_mac)) {
+        return;
+    }
+
+    const TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_mesh_lock);
+    espnow_l2_mesh_route_t *available = NULL;
+    espnow_l2_mesh_route_t *oldest = NULL;
+    for (size_t i = 0; i < ESPNOW_L2_MESH_ROUTE_COUNT; i++) {
+        espnow_l2_mesh_route_t *route = &s_mesh_routes[i];
+        if (route->active &&
+            memcmp(route->ethernet_mac, ethernet_mac, ESP_NOW_ETH_ALEN) == 0) {
+            available = route;
+            break;
+        }
+        if (!route->active ||
+            now - route->last_seen > pdMS_TO_TICKS(ESPNOW_L2_MESH_ROUTE_TIMEOUT_MS)) {
+            available = route;
+            break;
+        }
+        if (oldest == NULL || route->last_seen < oldest->last_seen) {
+            oldest = route;
+        }
+    }
+    if (available == NULL) {
+        available = oldest;
+    }
+    if (available != NULL) {
+        available->active = true;
+        memcpy(available->ethernet_mac, ethernet_mac, ESP_NOW_ETH_ALEN);
+        memcpy(available->next_hop, next_hop, ESP_NOW_ETH_ALEN);
+        available->last_seen = now;
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+}
+
+static bool mesh_lookup_route(const uint8_t ethernet_mac[ESP_NOW_ETH_ALEN],
+                              uint8_t next_hop[ESP_NOW_ETH_ALEN])
+{
+    bool found = false;
+    const TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_mesh_lock);
+    for (size_t i = 0; i < ESPNOW_L2_MESH_ROUTE_COUNT; i++) {
+        espnow_l2_mesh_route_t *route = &s_mesh_routes[i];
+        if (route->active &&
+            now - route->last_seen > pdMS_TO_TICKS(ESPNOW_L2_MESH_ROUTE_TIMEOUT_MS)) {
+            route->active = false;
+        }
+        if (route->active &&
+            memcmp(route->ethernet_mac, ethernet_mac, ESP_NOW_ETH_ALEN) == 0) {
+            memcpy(next_hop, route->next_hop, ESP_NOW_ETH_ALEN);
+            found = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+    return found;
+}
+
+static void mesh_expire_neighbor_routes(const uint8_t neighbor[ESP_NOW_ETH_ALEN])
+{
+    portENTER_CRITICAL(&s_mesh_lock);
+    for (size_t i = 0; i < ESPNOW_L2_MESH_ROUTE_COUNT; i++) {
+        if (s_mesh_routes[i].active &&
+            memcmp(s_mesh_routes[i].next_hop, neighbor, ESP_NOW_ETH_ALEN) == 0) {
+            s_mesh_routes[i].active = false;
+        }
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+}
+
+static void mesh_receive_beacon(const esp_now_recv_info_t *info,
+                                const uint8_t *data)
+{
+    const uint8_t *root_mac = data + ESPNOW_L2_HEADER_LEN;
+    const uint8_t *orchestrator_mac = root_mac + ESP_NOW_ETH_ALEN;
+    const uint8_t *parent_mac = orchestrator_mac + ESP_NOW_ETH_ALEN;
+    const uint8_t layer = data[28];
+    const uint8_t child_count = data[29];
+    const uint8_t flags = data[30];
+    const uint32_t node_online_seconds = read_be32(data + 31);
+    const uint32_t coordinator_age = read_be32(data + 35);
+    const uint8_t channel_target = data[39];
+    const uint8_t channel_countdown = data[40];
+    const uint8_t coordinator_lease_units = data[41];
+    if (layer > ESPNOW_L2_MESH_MAX_HOPS ||
+        mesh_mac_is_zero(root_mac) || mesh_mac_is_zero(orchestrator_mac) ||
+        (info->src_addr[0] & 1U) != 0) {
+        return;
+    }
+
+    const TickType_t now = xTaskGetTickCount();
+    const int8_t rssi = info->rx_ctrl != NULL ? info->rx_ctrl->rssi : INT8_MIN;
+    bool changed_coordinator = false;
+    portENTER_CRITICAL(&s_mesh_lock);
+
+    espnow_l2_mesh_neighbor_t *neighbor = NULL;
+    espnow_l2_mesh_neighbor_t *available = NULL;
+    for (size_t i = 0; i < ESPNOW_L2_MESH_NEIGHBOR_COUNT; i++) {
+        espnow_l2_mesh_neighbor_t *candidate = &s_mesh_neighbors[i];
+        if (candidate->active &&
+            memcmp(candidate->mac, info->src_addr, ESP_NOW_ETH_ALEN) == 0) {
+            neighbor = candidate;
+            break;
+        }
+        if (!candidate->active ||
+            now - candidate->last_seen > pdMS_TO_TICKS(ESPNOW_L2_MESH_NEIGHBOR_TIMEOUT_MS)) {
+            available = candidate;
+        }
+    }
+    if (neighbor == NULL) {
+        neighbor = available;
+    }
+    if (neighbor == NULL) {
+        portEXIT_CRITICAL(&s_mesh_lock);
+        return;
+    }
+    memset(neighbor, 0, sizeof(*neighbor));
+    neighbor->active = true;
+    memcpy(neighbor->mac, info->src_addr, ESP_NOW_ETH_ALEN);
+    memcpy(neighbor->root_mac, root_mac, ESP_NOW_ETH_ALEN);
+    memcpy(neighbor->orchestrator_mac, orchestrator_mac, ESP_NOW_ETH_ALEN);
+    memcpy(neighbor->parent_mac, parent_mac, ESP_NOW_ETH_ALEN);
+    neighbor->layer = layer;
+    neighbor->child_count = child_count;
+    neighbor->rssi = rssi;
+    neighbor->node_online_seconds = node_online_seconds;
+    neighbor->coordinator_online_age = coordinator_age;
+    neighbor->coordinator_lease_units = coordinator_lease_units;
+    neighbor->root_gateway = (flags & 1U) != 0;
+    neighbor->last_seen = now;
+
+    const bool coordinator_expired =
+        !mesh_mac_is_zero(s_mesh_orchestrator_mac) &&
+        (int32_t)(now - s_mesh_coordinator_lease_until) >= 0;
+    if (coordinator_expired) {
+        memset(s_mesh_orchestrator_mac, 0, ESP_NOW_ETH_ALEN);
+        memset(s_mesh_root_mac, 0, ESP_NOW_ETH_ALEN);
+        s_mesh_coordinator_online_age = 0;
+        s_mesh_coordinator_age_at_us = esp_timer_get_time();
+        if (ESPNOW_L2_IS_HUB && s_ethernet_up) {
+            memcpy(s_mesh_orchestrator_mac, s_local_mac, ESP_NOW_ETH_ALEN);
+            memcpy(s_mesh_root_mac, s_local_mac, ESP_NOW_ETH_ALEN);
+            s_mesh_coordinator_online_age = mesh_own_root_age(now);
+            s_mesh_coordinator_age_at_us = esp_timer_get_time();
+            s_mesh_coordinator_lease_until =
+                now + pdMS_TO_TICKS(ESPNOW_L2_MESH_COORDINATOR_LEASE_MS);
+        }
+        changed_coordinator = true;
+    }
+
+    const uint32_t current_age = mesh_current_coordinator_age(now);
+    const bool same_coordinator =
+        memcmp(orchestrator_mac, s_mesh_orchestrator_mac,
+               ESP_NOW_ETH_ALEN) == 0;
+    const bool candidate_is_valid = coordinator_lease_units > 0;
+    if (candidate_is_valid &&
+        (same_coordinator ||
+         mesh_root_precedes(orchestrator_mac, coordinator_age,
+                            s_mesh_orchestrator_mac, current_age))) {
+        if (!same_coordinator) {
+            changed_coordinator = true;
+            s_mesh_coordinator_online_age = coordinator_age;
+            s_mesh_coordinator_age_at_us = esp_timer_get_time();
+            memcpy(s_mesh_orchestrator_mac, orchestrator_mac, ESP_NOW_ETH_ALEN);
+            memcpy(s_mesh_root_mac, root_mac, ESP_NOW_ETH_ALEN);
+        }
+        const TickType_t lease =
+            pdMS_TO_TICKS((uint32_t)coordinator_lease_units * 500U);
+        s_mesh_coordinator_lease_until = now + lease;
+        const bool selected_path_neighbor =
+            memcmp(info->src_addr, s_mesh_orchestrator_mac,
+                   ESP_NOW_ETH_ALEN) == 0 ||
+            memcmp(info->src_addr, s_mesh_parent_mac,
+                   ESP_NOW_ETH_ALEN) == 0;
+        if (selected_path_neighbor && channel_countdown > 0 &&
+            channel_target >= 1 && channel_target <= 13) {
+            s_mesh_channel_switch_target = channel_target;
+            s_mesh_channel_switch_at =
+                now + pdMS_TO_TICKS((uint32_t)channel_countdown *
+                                     ESPNOW_L2_MESH_BEACON_INTERVAL_MS);
+        }
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+    if (changed_coordinator) {
+        ESP_LOGI(TAG, "Mesh orchestrator selected: %02x:%02x:%02x:%02x:%02x:%02x",
+                 s_mesh_orchestrator_mac[0], s_mesh_orchestrator_mac[1],
+                 s_mesh_orchestrator_mac[2], s_mesh_orchestrator_mac[3],
+                 s_mesh_orchestrator_mac[4], s_mesh_orchestrator_mac[5]);
+    }
+}
+
+static void mesh_prune_neighbors(TickType_t now)
+{
+    uint8_t expired[ESPNOW_L2_MESH_NEIGHBOR_COUNT][ESP_NOW_ETH_ALEN];
+    size_t expired_count = 0;
+    portENTER_CRITICAL(&s_mesh_lock);
+    for (size_t i = 0; i < ESPNOW_L2_MESH_NEIGHBOR_COUNT; i++) {
+        espnow_l2_mesh_neighbor_t *neighbor = &s_mesh_neighbors[i];
+        if (neighbor->active &&
+            now - neighbor->last_seen >
+                pdMS_TO_TICKS(ESPNOW_L2_MESH_NEIGHBOR_TIMEOUT_MS)) {
+            memcpy(expired[expired_count++], neighbor->mac, ESP_NOW_ETH_ALEN);
+            neighbor->active = false;
+        }
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+    for (size_t i = 0; i < expired_count; i++) {
+        mesh_expire_neighbor_routes(expired[i]);
+    }
+}
+
+static void mesh_select_parent(TickType_t now)
+{
+    uint8_t selected_mac[ESP_NOW_ETH_ALEN] = { 0 };
+    uint8_t selected_root[ESP_NOW_ETH_ALEN] = { 0 };
+    uint8_t selected_layer = UINT8_MAX;
+    uint8_t selected_rank = UINT8_MAX;
+    uint8_t selected_children = UINT8_MAX;
+    int8_t selected_rssi = INT8_MIN;
+    const bool is_root = ESPNOW_L2_IS_HUB;
+    bool root_online = is_root && s_ethernet_up;
+    uint8_t old_parent[ESP_NOW_ETH_ALEN];
+
+    portENTER_CRITICAL(&s_mesh_lock);
+    if (!mesh_mac_is_zero(s_mesh_orchestrator_mac) &&
+        (int32_t)(now - s_mesh_coordinator_lease_until) >= 0) {
+        memset(s_mesh_orchestrator_mac, 0, ESP_NOW_ETH_ALEN);
+        memset(s_mesh_root_mac, 0, ESP_NOW_ETH_ALEN);
+        s_mesh_coordinator_online_age = 0;
+        s_mesh_coordinator_age_at_us = esp_timer_get_time();
+    }
+    if (root_online && mesh_mac_is_zero(s_mesh_orchestrator_mac)) {
+        memcpy(s_mesh_orchestrator_mac, s_local_mac, ESP_NOW_ETH_ALEN);
+        memcpy(s_mesh_root_mac, s_local_mac, ESP_NOW_ETH_ALEN);
+        s_mesh_coordinator_online_age = mesh_own_root_age(now);
+        s_mesh_coordinator_age_at_us = esp_timer_get_time();
+        s_mesh_coordinator_lease_until =
+            now + pdMS_TO_TICKS(ESPNOW_L2_MESH_COORDINATOR_LEASE_MS);
+    }
+    if (root_online &&
+        memcmp(s_mesh_orchestrator_mac, s_local_mac, ESP_NOW_ETH_ALEN) == 0) {
+        s_mesh_coordinator_lease_until =
+            now + pdMS_TO_TICKS(ESPNOW_L2_MESH_COORDINATOR_LEASE_MS);
+    }
+    if (root_online &&
+        memcmp(s_mesh_orchestrator_mac, s_local_mac, ESP_NOW_ETH_ALEN) == 0) {
+        s_mesh_layer = 0;
+        memcpy(s_mesh_root_mac, s_local_mac, ESP_NOW_ETH_ALEN);
+    } else {
+        for (size_t i = 0; i < ESPNOW_L2_MESH_NEIGHBOR_COUNT; i++) {
+            const espnow_l2_mesh_neighbor_t *candidate = &s_mesh_neighbors[i];
+            if (!candidate->active ||
+                now - candidate->last_seen >
+                    pdMS_TO_TICKS(ESPNOW_L2_MESH_NEIGHBOR_TIMEOUT_MS) ||
+                candidate->coordinator_lease_units == 0 ||
+                memcmp(candidate->orchestrator_mac, s_mesh_orchestrator_mac,
+                       ESP_NOW_ETH_ALEN) != 0 ||
+                candidate->layer >= ESPNOW_L2_MESH_MAX_HOPS ||
+                candidate->child_count >= ESPNOW_L2_MESH_NEIGHBOR_COUNT) {
+                continue;
+            }
+            const uint8_t rank = candidate->root_gateway ? 0 : candidate->layer;
+            if (rank < selected_rank ||
+                (rank == selected_rank &&
+                 candidate->child_count < selected_children) ||
+                (rank == selected_rank &&
+                 candidate->child_count == selected_children &&
+                 candidate->rssi > selected_rssi)) {
+                memcpy(selected_mac, candidate->mac, ESP_NOW_ETH_ALEN);
+                memcpy(selected_root, candidate->root_mac, ESP_NOW_ETH_ALEN);
+                selected_rank = rank;
+                selected_layer = candidate->layer;
+                selected_children = candidate->child_count;
+                selected_rssi = candidate->rssi;
+            }
+        }
+        if (selected_layer != UINT8_MAX) {
+            s_mesh_layer = selected_layer + 1;
+            if (!is_root || !root_online) {
+                memcpy(s_mesh_root_mac, selected_root, ESP_NOW_ETH_ALEN);
+            }
+        } else {
+            s_mesh_layer = UINT8_MAX;
+        }
+    }
+    memcpy(old_parent, s_mesh_parent_mac, ESP_NOW_ETH_ALEN);
+    const bool had_parent = !mesh_mac_is_zero(s_mesh_parent_mac);
+    const bool has_parent = !mesh_mac_is_zero(selected_mac);
+    const bool parent_changed =
+        had_parent != has_parent ||
+        (had_parent && has_parent &&
+         memcmp(s_mesh_parent_mac, selected_mac, ESP_NOW_ETH_ALEN) != 0);
+    if (parent_changed) {
+        memcpy(s_mesh_parent_mac, selected_mac, ESP_NOW_ETH_ALEN);
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+
+    if (parent_changed && had_parent) {
+        mesh_expire_neighbor_routes(old_parent);
+    }
+    if (is_root && root_online &&
+        memcmp(s_mesh_orchestrator_mac, s_local_mac, ESP_NOW_ETH_ALEN) == 0) {
+        return;
+    }
+    portENTER_CRITICAL(&s_peer_lock);
+    if (has_parent) {
+        memcpy(s_peer_mac, selected_mac, ESP_NOW_ETH_ALEN);
+        s_peer_known = true;
+    } else if (ESPNOW_L2_IS_MESH) {
+        s_peer_known = false;
+    }
+    portEXIT_CRITICAL(&s_peer_lock);
+    if (parent_changed) {
+        if (has_parent) {
+            ESP_LOGI(TAG, "Mesh upstream connection uses parent %02x:%02x:%02x:%02x:%02x:%02x at layer %u",
+                     selected_mac[0], selected_mac[1], selected_mac[2],
+                     selected_mac[3], selected_mac[4], selected_mac[5],
+                     (unsigned)s_mesh_layer);
+        } else {
+            ESP_LOGW(TAG, "Mesh parent unavailable; entering idle recovery");
+        }
+    }
+}
+
+static uint8_t mesh_coordinator_lease_remaining(TickType_t now)
+{
+    uint8_t remaining = 0;
+    portENTER_CRITICAL(&s_mesh_lock);
+    if (!mesh_mac_is_zero(s_mesh_orchestrator_mac) &&
+        (int32_t)(s_mesh_coordinator_lease_until - now) > 0) {
+        const TickType_t ticks = s_mesh_coordinator_lease_until - now;
+        const uint32_t units =
+            (ticks * 2U + configTICK_RATE_HZ - 1U) / configTICK_RATE_HZ;
+        remaining = units > UINT8_MAX ? UINT8_MAX : (uint8_t)units;
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+    return remaining;
+}
+
+static void mesh_service_channel(TickType_t now)
+{
+#if CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP
+    const bool coordinator =
+        !mesh_mac_is_zero(s_mesh_orchestrator_mac) &&
+        memcmp(s_mesh_orchestrator_mac, s_local_mac, ESP_NOW_ETH_ALEN) == 0;
+    if (ESPNOW_L2_IS_HUB && s_ethernet_up && coordinator) {
+        if (s_mesh_next_channel_switch == 0) {
+            s_mesh_next_channel_switch =
+                now + pdMS_TO_TICKS(CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP_INTERVAL_SECONDS *
+                                    1000U);
+        }
+        if (s_mesh_channel_switch_target == 0 &&
+            (int32_t)(now - s_mesh_next_channel_switch) >= 0) {
+            uint8_t current_channel = CONFIG_ESPNOW_L2_CHANNEL;
+            wifi_second_chan_t second_channel;
+            if (esp_wifi_get_channel(&current_channel, &second_channel) != ESP_OK) {
+                current_channel = CONFIG_ESPNOW_L2_CHANNEL;
+            }
+            s_mesh_channel_switch_target =
+                current_channel >= 13 ? 1 : current_channel + 1;
+            s_mesh_channel_switch_at =
+                now + pdMS_TO_TICKS(ESPNOW_L2_MESH_CHANNEL_ANNOUNCE_MS);
+            s_mesh_next_channel_switch =
+                s_mesh_channel_switch_at +
+                pdMS_TO_TICKS(CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP_INTERVAL_SECONDS *
+                              1000U);
+        }
+    }
+#endif
+
+    if (s_mesh_channel_switch_target != 0 &&
+        (int32_t)(now - s_mesh_channel_switch_at) >= 0) {
+        const uint8_t target = s_mesh_channel_switch_target;
+        esp_err_t err = esp_wifi_set_channel(target, WIFI_SECOND_CHAN_NONE);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Mesh channel changed to %u", (unsigned)target);
+            s_mesh_channel_switch_target = 0;
+            s_mesh_channel_switch_at = 0;
+        } else {
+            ESP_LOGW(TAG, "Mesh channel change to %u failed: %s",
+                     (unsigned)target, esp_err_to_name(err));
+            s_mesh_channel_switch_at = now + pdMS_TO_TICKS(1000);
+        }
+    }
+
+    const bool coordinator_known = !mesh_mac_is_zero(s_mesh_orchestrator_mac);
+    if (!coordinator_known && (!ESPNOW_L2_IS_HUB || !s_ethernet_up) &&
+        (int32_t)(now - s_mesh_next_channel_scan) >= 0) {
+        if (s_mesh_scan_channel < 1 || s_mesh_scan_channel > 13) {
+            s_mesh_scan_channel = CONFIG_ESPNOW_L2_CHANNEL;
+        } else {
+            s_mesh_scan_channel = s_mesh_scan_channel >= 13
+                                      ? 1
+                                      : s_mesh_scan_channel + 1;
+        }
+        esp_err_t err = esp_wifi_set_channel(s_mesh_scan_channel,
+                                             WIFI_SECOND_CHAN_NONE);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Mesh recovery scan channel %u failed: %s",
+                     (unsigned)s_mesh_scan_channel, esp_err_to_name(err));
+        }
+        s_mesh_next_channel_scan =
+            now + pdMS_TO_TICKS(ESPNOW_L2_MESH_CHANNEL_SCAN_MS);
+    }
+}
+
+static uint8_t mesh_child_count(TickType_t now)
+{
+    uint8_t count = 0;
+    portENTER_CRITICAL(&s_mesh_lock);
+    for (size_t i = 0; i < ESPNOW_L2_MESH_NEIGHBOR_COUNT; i++) {
+        const espnow_l2_mesh_neighbor_t *neighbor = &s_mesh_neighbors[i];
+        if (neighbor->active &&
+            now - neighbor->last_seen <=
+                pdMS_TO_TICKS(ESPNOW_L2_MESH_NEIGHBOR_TIMEOUT_MS) &&
+            memcmp(neighbor->parent_mac, s_local_mac, ESP_NOW_ETH_ALEN) == 0) {
+            count++;
+        }
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+    return count;
+}
+
+static bool mesh_neighbor_is_live(const uint8_t mac[ESP_NOW_ETH_ALEN],
+                                  TickType_t now)
+{
+    bool found = false;
+    portENTER_CRITICAL(&s_mesh_lock);
+    for (size_t i = 0; i < ESPNOW_L2_MESH_NEIGHBOR_COUNT; i++) {
+        const espnow_l2_mesh_neighbor_t *neighbor = &s_mesh_neighbors[i];
+        if (neighbor->active &&
+            now - neighbor->last_seen <=
+                pdMS_TO_TICKS(ESPNOW_L2_MESH_NEIGHBOR_TIMEOUT_MS) &&
+            memcmp(neighbor->mac, mac, ESP_NOW_ETH_ALEN) == 0) {
+            found = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+    return found;
+}
+
+static size_t mesh_select_frame_destinations(
+    const espnow_l2_packet_t *packet,
+    uint8_t destinations[ESPNOW_L2_MESH_NEIGHBOR_COUNT][ESP_NOW_ETH_ALEN])
+{
+    const uint16_t ethernet_offset =
+        packet->mesh_relay ? ESPNOW_L2_MESH_HEADER_LEN : 0;
+    if (packet->length < ethernet_offset + 14) {
+        return 0;
+    }
+
+    const TickType_t now = xTaskGetTickCount();
+    const uint8_t *destination = packet->buffer + ethernet_offset;
+    const bool multicast = (destination[0] & 1U) != 0;
+    const bool has_ingress = !mesh_mac_is_zero(packet->mesh_ingress);
+    uint8_t parent[ESP_NOW_ETH_ALEN];
+    portENTER_CRITICAL(&s_mesh_lock);
+    memcpy(parent, s_mesh_parent_mac, ESP_NOW_ETH_ALEN);
+    portEXIT_CRITICAL(&s_mesh_lock);
+
+    if (!multicast) {
+        uint8_t next_hop[ESP_NOW_ETH_ALEN];
+        if (mesh_lookup_route(destination, next_hop)) {
+            if (mesh_mac_is_zero(next_hop) ||
+                (has_ingress &&
+                 memcmp(next_hop, packet->mesh_ingress,
+                        ESP_NOW_ETH_ALEN) == 0) ||
+                !mesh_neighbor_is_live(next_hop, now)) {
+                return 0;
+            }
+            memcpy(destinations[0], next_hop, ESP_NOW_ETH_ALEN);
+            return 1;
+        }
+    }
+
+    const bool arrived_from_parent =
+        has_ingress && !mesh_mac_is_zero(parent) &&
+        memcmp(parent, packet->mesh_ingress, ESP_NOW_ETH_ALEN) == 0;
+    const bool forward_upstream =
+        !multicast && !arrived_from_parent &&
+        !ESPNOW_L2_IS_HUB && !mesh_mac_is_zero(parent);
+    size_t count = 0;
+    portENTER_CRITICAL(&s_mesh_lock);
+    for (size_t i = 0; i < ESPNOW_L2_MESH_NEIGHBOR_COUNT; i++) {
+        const espnow_l2_mesh_neighbor_t *neighbor = &s_mesh_neighbors[i];
+        if (!neighbor->active ||
+            now - neighbor->last_seen >
+                pdMS_TO_TICKS(ESPNOW_L2_MESH_NEIGHBOR_TIMEOUT_MS) ||
+            (has_ingress &&
+             memcmp(neighbor->mac, packet->mesh_ingress,
+                    ESP_NOW_ETH_ALEN) == 0)) {
+            continue;
+        }
+        const bool is_parent =
+            memcmp(neighbor->mac, parent, ESP_NOW_ETH_ALEN) == 0;
+        const bool is_child =
+            memcmp(neighbor->parent_mac, s_local_mac,
+                   ESP_NOW_ETH_ALEN) == 0;
+        if ((arrived_from_parent && !is_child) ||
+            (forward_upstream && !is_parent)) {
+            continue;
+        }
+        memcpy(destinations[count++], neighbor->mac, ESP_NOW_ETH_ALEN);
+    }
+    portEXIT_CRITICAL(&s_mesh_lock);
+    return count;
+}
+
+static bool mesh_send_frame_fragment(
+    const espnow_l2_packet_t *packet,
+    const uint8_t *data,
+    size_t length)
+{
+    uint8_t destinations[ESPNOW_L2_MESH_NEIGHBOR_COUNT][ESP_NOW_ETH_ALEN];
+    const size_t count = mesh_select_frame_destinations(packet, destinations);
+    bool sent = count == 0;
+    for (size_t i = 0; i < count; i++) {
+        if (send_fragment_to_peer(destinations[i], data, length)) {
+            sent = true;
+        }
+    }
+    return sent;
+}
+#endif
 
 static bool copy_peer_mac(uint8_t mac[ESP_NOW_ETH_ALEN])
 {
@@ -603,6 +1276,11 @@ static void persist_pairing_state(void)
 static void refresh_hub_pairing_policy(void)
 {
 #if ESPNOW_L2_IS_HUB
+#if ESPNOW_L2_IS_MESH
+    if (!mesh_is_local_coordinator()) {
+        return;
+    }
+#endif
     const TickType_t now = xTaskGetTickCount();
     if ((int32_t)(now - s_next_policy_check) < 0) {
         return;
@@ -854,7 +1532,11 @@ static bool send_fragment_to_peer(const uint8_t peer_mac[ESP_NOW_ETH_ALEN],
     if (!esp_now_is_peer_exist(peer_mac)) {
         esp_now_peer_info_t peer = { 0 };
         memcpy(peer.peer_addr, peer_mac, sizeof(peer.peer_addr));
+#if ESPNOW_L2_IS_MESH
+        peer.channel = 0;
+#else
         peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
+#endif
         peer.ifidx = WIFI_IF_STA;
         esp_err_t err = esp_now_add_peer(&peer);
         if (err != ESP_OK && err != ESP_ERR_ESPNOW_EXIST) {
@@ -906,33 +1588,76 @@ static bool send_fragment(const uint8_t *data, size_t length)
 
 static void send_hub_beacon(void)
 {
-#if ESPNOW_L2_IS_MESH && ESPNOW_L2_IS_STAR_REMOTE
-    uint8_t hub_mac[ESP_NOW_ETH_ALEN];
-    if (!copy_peer_mac(hub_mac)) {
-        return;
-    }
+#if ESPNOW_L2_IS_MESH
+    uint8_t beacon[ESPNOW_L2_MESH_BEACON_LEN] = { 0 };
+#else
+    uint8_t beacon[ESPNOW_L2_HEADER_LEN] = { 0 };
 #endif
-    uint8_t beacon[ESPNOW_L2_HEADER_LEN +
-                   (ESPNOW_L2_IS_MESH ? ESP_NOW_ETH_ALEN : 0)] = { 0 };
     beacon[0] = 'E';
     beacon[1] = 'L';
     beacon[2] = 1;
 #if ESPNOW_L2_IS_HUB
+#if ESPNOW_L2_IS_MESH
+    if (mesh_is_local_coordinator()) {
+        beacon[3] = (pairing_window_is_open() ? 1U : 0U) |
+                    (pairing_is_required() ? 2U : 0U) |
+                    (data_encryption_is_required() ? 4U : 0U);
+    } else {
+        portENTER_CRITICAL(&s_peer_lock);
+        beacon[3] = (s_hub_pairing_open ? 1U : 0U) |
+                    (s_pairing_required ? 2U : 0U) |
+                    (s_data_encryption_required ? 4U : 0U);
+        portEXIT_CRITICAL(&s_peer_lock);
+    }
+#else
     beacon[3] = (pairing_window_is_open() ? 1U : 0U) |
                 (pairing_is_required() ? 2U : 0U) |
                 (data_encryption_is_required() ? 4U : 0U);
+#endif
 #else
     portENTER_CRITICAL(&s_peer_lock);
     beacon[3] = (s_hub_pairing_open ? 1U : 0U) |
                 (s_pairing_required ? 2U : 0U) |
                 (s_data_encryption_required ? 4U : 0U);
-#if ESPNOW_L2_IS_MESH
-    memcpy(beacon + ESPNOW_L2_HEADER_LEN, hub_mac, ESP_NOW_ETH_ALEN);
-#endif
     portEXIT_CRITICAL(&s_peer_lock);
 #endif
-#if ESPNOW_L2_IS_MESH && ESPNOW_L2_IS_HUB
-    memcpy(beacon + ESPNOW_L2_HEADER_LEN, s_local_mac, ESP_NOW_ETH_ALEN);
+#if ESPNOW_L2_IS_MESH
+    const TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_mesh_lock);
+    if (ESPNOW_L2_IS_HUB && s_ethernet_up) {
+        memcpy(beacon + ESPNOW_L2_HEADER_LEN, s_local_mac, ESP_NOW_ETH_ALEN);
+    } else {
+        memcpy(beacon + ESPNOW_L2_HEADER_LEN, s_mesh_root_mac,
+               ESP_NOW_ETH_ALEN);
+    }
+    memcpy(beacon + ESPNOW_L2_HEADER_LEN + ESP_NOW_ETH_ALEN,
+           s_mesh_orchestrator_mac, ESP_NOW_ETH_ALEN);
+    memcpy(beacon + ESPNOW_L2_HEADER_LEN + 2 * ESP_NOW_ETH_ALEN,
+           s_mesh_parent_mac, ESP_NOW_ETH_ALEN);
+    beacon[28] = ESPNOW_L2_IS_HUB &&
+                         s_ethernet_up &&
+                         memcmp(s_mesh_orchestrator_mac, s_local_mac,
+                                ESP_NOW_ETH_ALEN) == 0
+                     ? 0
+                     : s_mesh_layer;
+    const uint8_t channel_target = s_mesh_channel_switch_target;
+    const TickType_t channel_switch_at = s_mesh_channel_switch_at;
+    const uint32_t coordinator_age = mesh_current_coordinator_age(now);
+    portEXIT_CRITICAL(&s_mesh_lock);
+    beacon[29] = mesh_child_count(now);
+    beacon[30] = (ESPNOW_L2_IS_HUB && s_ethernet_up) ? 1U : 0U;
+    write_be32(beacon + 31, (uint32_t)(esp_timer_get_time() / 1000000));
+    write_be32(beacon + 35, coordinator_age);
+    beacon[39] = channel_target;
+    if (channel_target != 0 &&
+        (int32_t)(channel_switch_at - now) > 0) {
+        const TickType_t remaining = channel_switch_at - now;
+        const uint32_t countdown =
+            (remaining + pdMS_TO_TICKS(ESPNOW_L2_MESH_BEACON_INTERVAL_MS) - 1U) /
+            pdMS_TO_TICKS(ESPNOW_L2_MESH_BEACON_INTERVAL_MS);
+        beacon[40] = countdown > UINT8_MAX ? UINT8_MAX : (uint8_t)countdown;
+    }
+    beacon[41] = mesh_coordinator_lease_remaining(now);
 #endif
     beacon[9] = ESPNOW_L2_HUB_BEACON;
     if (!send_fragment(beacon, sizeof(beacon))) {
@@ -1065,6 +1790,9 @@ static bool send_encrypted_frame(const espnow_l2_packet_t *packet,
 {
     uint8_t destinations[ESPNOW_L2_MAX_REMOTES][ESP_NOW_ETH_ALEN];
     size_t count = 0;
+#if ESPNOW_L2_IS_MESH
+    count = mesh_select_frame_destinations(packet, destinations);
+#else
     portENTER_CRITICAL(&s_security_lock);
     for (size_t i = 0; i < ESPNOW_L2_MAX_REMOTES; i++) {
         const espnow_l2_security_peer_t *peer = &s_security_peers[i];
@@ -1073,8 +1801,9 @@ static bool send_encrypted_frame(const espnow_l2_packet_t *packet,
         }
     }
     portEXIT_CRITICAL(&s_security_lock);
+#endif
 
-    bool sent = false;
+    bool sent = count == 0;
     for (size_t i = 0; i < count; i++) {
         if (send_encrypted_frame_to_peer(destinations[i], packet, encoded)) {
             sent = true;
@@ -1090,12 +1819,25 @@ static void ethernet_to_espnow_task(void *arg)
     uint8_t encoded[ESP_NOW_MAX_DATA_LEN_V2];
     TickType_t next_beacon = xTaskGetTickCount();
     TickType_t next_pair_request = xTaskGetTickCount();
+#if ESPNOW_L2_IS_MESH
+    TickType_t next_mesh_maintenance = xTaskGetTickCount();
+#endif
 
     while (true) {
         update_pairing_io();
         persist_pairing_state();
         refresh_hub_pairing_policy();
         const TickType_t now = xTaskGetTickCount();
+#if ESPNOW_L2_IS_MESH
+        if ((int32_t)(now - next_mesh_maintenance) >= 0) {
+            mesh_prune_neighbors(now);
+            mesh_select_parent(now);
+            mesh_service_channel(now);
+            next_mesh_maintenance =
+                xTaskGetTickCount() +
+                pdMS_TO_TICKS(ESPNOW_L2_MESH_BEACON_INTERVAL_MS);
+        }
+#endif
         if (ESPNOW_L2_IS_HUB ||
             (ESPNOW_L2_IS_MESH && ESPNOW_L2_IS_STAR_REMOTE)) {
             if ((int32_t)(now - next_beacon) >= 0) {
@@ -1183,7 +1925,12 @@ static void ethernet_to_espnow_task(void *arg)
             copy_outgoing_payload(&packet, offset, chunk,
                                   encoded + ESPNOW_L2_HEADER_LEN);
 
+#if ESPNOW_L2_IS_MESH
+            if (!mesh_send_frame_fragment(&packet, encoded,
+                                          ESPNOW_L2_HEADER_LEN + chunk)) {
+#else
             if (!send_fragment(encoded, ESPNOW_L2_HEADER_LEN + chunk)) {
+#endif
                 sent = false;
                 break;
             }
@@ -1327,7 +2074,11 @@ static bool remember_security_peer(const uint8_t mac[ESP_NOW_ETH_ALEN],
     if (!esp_now_is_peer_exist(mac)) {
         esp_now_peer_info_t peer = { 0 };
         memcpy(peer.peer_addr, mac, ESP_NOW_ETH_ALEN);
+#if ESPNOW_L2_IS_MESH
+        peer.channel = 0;
+#else
         peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
+#endif
         peer.ifidx = WIFI_IF_STA;
         esp_err_t err = esp_now_add_peer(&peer);
         if (err != ESP_OK && err != ESP_ERR_ESPNOW_EXIST) {
@@ -1442,29 +2193,27 @@ static void receive_callback(const esp_now_recv_info_t *info,
     }
 
     if (data[9] == ESPNOW_L2_HUB_BEACON) {
-#if ESPNOW_L2_IS_STAR_REMOTE
-        if (data_length == ESPNOW_L2_HEADER_LEN +
-                           (ESPNOW_L2_IS_MESH ? ESP_NOW_ETH_ALEN : 0)) {
-            uint8_t peer[ESP_NOW_ETH_ALEN];
 #if ESPNOW_L2_IS_MESH
-            const uint8_t *hub_mac = data + ESPNOW_L2_HEADER_LEN;
-            if ((hub_mac[0] & 1U) != 0) {
-                return;
+        if (data_length == ESPNOW_L2_MESH_BEACON_LEN) {
+            mesh_receive_beacon(info, data);
+            if (mesh_accept_policy_from_peer(info->src_addr)) {
+                portENTER_CRITICAL(&s_peer_lock);
+                s_hub_pairing_open = (data[3] & 1U) != 0;
+                s_pairing_required = (data[3] & 2U) != 0;
+                s_data_encryption_required = (data[3] & 4U) != 0;
+                s_hub_pairing_last_seen = xTaskGetTickCount();
+                portEXIT_CRITICAL(&s_peer_lock);
             }
-            bool known = copy_peer_mac(peer);
-            if (!known && s_broadcast_peer) {
-                learn_star_hub(hub_mac);
-                known = copy_peer_mac(peer);
-            }
-            if (known && memcmp(hub_mac, peer, ESP_NOW_ETH_ALEN) == 0) {
-#else
+        }
+#elif ESPNOW_L2_IS_STAR_REMOTE
+        if (data_length == ESPNOW_L2_HEADER_LEN) {
+            uint8_t peer[ESP_NOW_ETH_ALEN];
             bool known = copy_peer_mac(peer);
             if (!known && s_broadcast_peer) {
                 learn_star_hub(info->src_addr);
                 known = copy_peer_mac(peer);
             }
             if (known && memcmp(info->src_addr, peer, ESP_NOW_ETH_ALEN) == 0) {
-#endif
                 portENTER_CRITICAL(&s_peer_lock);
                 s_hub_pairing_open = (data[3] & 1U) != 0;
                 s_pairing_required = (data[3] & 2U) != 0;
@@ -1632,6 +2381,7 @@ static void receive_callback(const esp_now_recv_info_t *info,
         return;
     }
     memcpy(ethernet_frame, frame + ESPNOW_L2_MESH_HEADER_LEN, ethernet_length);
+    mesh_learn_route(ethernet_frame + 6, context->source);
     espnow_l2_packet_t ethernet_packet = {
         .buffer = ethernet_frame,
         .length = ethernet_length,
@@ -1650,6 +2400,7 @@ static void receive_callback(const esp_now_recv_info_t *info,
             .mesh_sequence = origin_sequence,
             .mesh_relay = true,
         };
+        memcpy(relay_packet.mesh_ingress, context->source, ESP_NOW_ETH_ALEN);
         if (xQueueSend(s_tx_queue, &relay_packet, 0) == pdTRUE) {
             frame = NULL;
         } else {
@@ -1696,6 +2447,10 @@ esp_err_t eth_espnow_l2_tunnel_eth_input(esp_eth_handle_t eth_handle,
         .buffer = buffer,
         .length = (uint16_t)length,
     };
+#if ESPNOW_L2_IS_MESH
+    static const uint8_t local_route[ESP_NOW_ETH_ALEN] = { 0 };
+    mesh_learn_route(buffer + 6, local_route);
+#endif
     if (xQueueSend(s_tx_queue, &packet, 0) != pdTRUE) {
         ESP_LOGW(TAG, "Ethernet-to-ESP-NOW queue full; dropping frame");
         free(buffer);
@@ -1789,7 +2544,11 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
         } else {
             memcpy(peer.peer_addr, s_peer_mac, sizeof(peer.peer_addr));
         }
+#if ESPNOW_L2_IS_MESH
+        peer.channel = 0;
+#else
         peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
+#endif
         peer.ifidx = WIFI_IF_STA;
         err = esp_now_add_peer(&peer);
         if (err != ESP_OK) {
@@ -1904,5 +2663,27 @@ init_failed:
 
 void eth_espnow_l2_tunnel_set_ethernet_link(bool up)
 {
+    const bool was_up = s_ethernet_up;
     s_ethernet_up = up;
+#if ESPNOW_L2_IS_MESH && ESPNOW_L2_IS_HUB
+    if (up != was_up) {
+        const TickType_t now = xTaskGetTickCount();
+        portENTER_CRITICAL(&s_mesh_lock);
+        if (up) {
+            s_mesh_root_connected_at_us = esp_timer_get_time();
+#if CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP
+            s_mesh_next_channel_switch = 0;
+#endif
+        } else if (memcmp(s_mesh_orchestrator_mac, s_local_mac,
+                          ESP_NOW_ETH_ALEN) == 0) {
+            memset(s_mesh_orchestrator_mac, 0, ESP_NOW_ETH_ALEN);
+            memset(s_mesh_root_mac, 0, ESP_NOW_ETH_ALEN);
+            s_mesh_coordinator_online_age = 0;
+            s_mesh_coordinator_age_at_us = esp_timer_get_time();
+            s_mesh_coordinator_lease_until = now;
+            s_mesh_layer = UINT8_MAX;
+        }
+        portEXIT_CRITICAL(&s_mesh_lock);
+    }
+#endif
 }

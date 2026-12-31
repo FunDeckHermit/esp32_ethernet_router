@@ -115,6 +115,7 @@ jobs:
               set-target esp32s3
             grep -Fxq 'CONFIG_ESPNOW_L2_HUB=y' sdkconfig.release.w5500_s3_espnow_mesh_root_node
             grep -Fxq 'CONFIG_ESPNOW_L2_MESH=y' sdkconfig.release.w5500_s3_espnow_mesh_root_node
+            grep -Fxq 'CONFIG_ESPNOW_L2_MESH_CHANNEL_HOP=y' sdkconfig.release.w5500_s3_espnow_mesh_root_node
             grep -Fxq 'CONFIG_ETH_DOWNLINK_W5500=y' sdkconfig.release.w5500_s3_espnow_mesh_root_node
             idf.py -B build_release_s3_espnow_mesh_root_node \
               -D SDKCONFIG=sdkconfig.release.w5500_s3_espnow_mesh_root_node \

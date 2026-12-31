@@ -67,8 +67,29 @@ menu "Ethernet Downlink"
         help
             Configure the hub-role image as the Root Node and the remote-role
             image on all other Mesh Nodes. Frames are flooded with duplicate
-            suppression and a strict four-radio-hop limit. Unlike ESP-MESH-LITE,
-            this protocol does not establish or track parent-child associations.
+            suppression and a strict four-radio-hop limit. Nodes select an
+            upstream parent from periodic neighbor beacons and learn Ethernet
+            destinations for next-hop forwarding. Unlike ESP-MESH-LITE, this
+            protocol uses ESP-NOW and its own lightweight tree control plane.
+
+    config ESPNOW_L2_MESH_CHANNEL_HOP
+        bool "Enable coordinated channel hopping from the Root Node"
+        default y
+        depends on ESPNOW_L2_MESH && ESPNOW_L2_HUB
+        help
+            The orchestrator Root Node announces a channel change before
+            switching; Mesh Nodes follow the announcement and scan channels
+            when they lose the mesh. Mesh Nodes also accept announcements
+            regardless of this option.
+
+    config ESPNOW_L2_MESH_CHANNEL_HOP_INTERVAL_SECONDS
+        int "Seconds between coordinated mesh channel changes"
+        default 30
+        range 10 3600
+        depends on ESPNOW_L2_MESH_CHANNEL_HOP
+        help
+            Channel changes are announced for five seconds before they take
+            effect. Choose a longer interval for networks carrying traffic.
 
     config ESPNOW_L2_PAIRING_REQUIRED
         bool "Require button pairing for remote / Mesh Nodes"
