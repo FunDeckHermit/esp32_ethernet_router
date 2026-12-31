@@ -152,6 +152,10 @@ static int s_pair_button_previous_level = 1;
 static TickType_t s_pair_led_last_toggle;
 static bool s_pair_led_state;
 
+static bool copy_security_tx_key(const uint8_t mac[ESP_NOW_ETH_ALEN],
+                                 uint8_t key[32],
+                                 uint64_t *nonce);
+
 #if CONFIG_ESPNOW_L2_HUB
 #define ESPNOW_L2_IS_HUB 1
 #else
