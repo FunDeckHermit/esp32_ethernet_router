@@ -19,6 +19,13 @@
 
 #include "eth_espnow_l2_tunnel.h"
 
+#ifndef CONFIG_ESPNOW_L2_CHANNEL
+#define CONFIG_ESPNOW_L2_CHANNEL 1
+#endif
+#ifndef CONFIG_ESPNOW_L2_PEER_MAC
+#define CONFIG_ESPNOW_L2_PEER_MAC "ff:ff:ff:ff:ff:ff"
+#endif
+
 #define ESPNOW_L2_QUEUE_LENGTH 12
 #define ESPNOW_L2_HEADER_LEN 10
 #define ESPNOW_L2_CHUNK_LEN (ESP_NOW_MAX_DATA_LEN_V2 - ESPNOW_L2_HEADER_LEN)
