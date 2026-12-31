@@ -537,6 +537,7 @@ static void refresh_hub_pairing_policy(void)
 
 static esp_err_t initialize_pairing_io(void)
 {
+    esp_err_t err;
 #if CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO >= 0
 #if CONFIG_ESPNOW_L2_PAIR_LED_GPIO >= 0
     if (CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO == CONFIG_ESPNOW_L2_PAIR_LED_GPIO) {
@@ -551,7 +552,7 @@ static esp_err_t initialize_pairing_io(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    esp_err_t err = gpio_config(&button_config);
+    err = gpio_config(&button_config);
     if (err != ESP_OK) {
         return err;
     }
@@ -565,7 +566,7 @@ static esp_err_t initialize_pairing_io(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    esp_err_t err = gpio_config(&led_config);
+    err = gpio_config(&led_config);
     if (err != ESP_OK) {
         return err;
     }
