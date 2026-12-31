@@ -66,11 +66,12 @@ menu "Ethernet Downlink"
         depends on ESPNOW_L2_TUNNEL && (ESPNOW_L2_HUB || ESPNOW_L2_STAR_REMOTE)
         help
             Configure the hub-role image as the Root Node and the remote-role
-            image on all other Mesh Nodes. Frames are flooded with duplicate
-            suppression and a strict four-radio-hop limit. Nodes select an
-            upstream parent from periodic neighbor beacons and learn Ethernet
-            destinations for next-hop forwarding. Unlike ESP-MESH-LITE, this
-            protocol uses ESP-NOW and its own lightweight tree control plane.
+            image on all other Mesh Nodes. Nodes select an upstream parent
+            from periodic neighbor beacons, learn Ethernet destinations for
+            next-hop forwarding, and flood unknown or multicast frames with
+            duplicate suppression and a strict four-radio-hop limit. Unlike
+            ESP-MESH-LITE, this protocol uses ESP-NOW and its own lightweight
+            tree control plane.
 
     config ESPNOW_L2_MESH_CHANNEL_HOP
         bool "Enable coordinated channel hopping from the Root Node"
