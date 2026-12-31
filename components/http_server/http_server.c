@@ -3365,7 +3365,8 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
                     "max-width:760px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee'>"
 #if CONFIG_ESPNOW_L2_MESH
                     "<h1>ESP-NOW root node access</h1>"
-                    "<p>Configure onboarding and user-data privacy for the whole mesh network.</p>"
+                    "<p>Use the current orchestrator Root Node's web UI to change onboarding "
+                    "and user-data privacy for the whole mesh network.</p>"
 #else
                     "<h1>ESP-NOW hub access</h1>"
                     "<p>Configure remote onboarding and user-data privacy for the whole network.</p>"
