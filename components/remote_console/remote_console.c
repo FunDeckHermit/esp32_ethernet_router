@@ -25,8 +25,6 @@
 #include "nvs.h"
 #include "lwip/sockets.h"
 #include "lwip/ip4_addr.h"
-#include "mbedtls/platform_util.h"
-
 #include "remote_console.h"
 #include "ssh_transport.h"
 #include "router_config.h"
@@ -36,13 +34,19 @@
 
 static const char *TAG = "remote_console";
 
+static void secure_zeroize(void *data, size_t len)
+{
+    volatile uint8_t *p = data;
+    while (len--) *p++ = 0;
+}
+
 /* NVS keys */
 #define NVS_KEY_ENABLED     "rc_enabled"
 #define NVS_KEY_PORT        "rc_port"
 #define NVS_KEY_BIND        "rc_bind"
 #define NVS_KEY_TIMEOUT     "rc_timeout"
 
-/* Task configuration (mbedTLS ECC + esp_console_run share this stack) */
+/* Task configuration (PSA ECC + esp_console_run share this stack) */
 #define RC_TASK_STACK_SIZE  6144
 #define RC_TASK_PRIORITY    5
 
@@ -601,7 +605,7 @@ static bool authenticate(ssh_conn_t *c, int64_t deadline) {
         if (wait_ms > 0) {
             delay_abortable(wait_ms);
             if (rc_should_abort()) {
-                if (pw) mbedtls_platform_zeroize(pw, pw_len);
+                if (pw) secure_zeroize(pw, pw_len);
                 return false;
             }
         }
@@ -612,9 +616,9 @@ static bool authenticate(ssh_conn_t *c, int64_t deadline) {
             memcpy(pw_buf, pw, pw_len);
             pw_buf[pw_len] = '\0';
             ok = verify_web_password(pw_buf);
-            mbedtls_platform_zeroize(pw_buf, sizeof(pw_buf));
+            secure_zeroize(pw_buf, sizeof(pw_buf));
         }
-        if (pw) mbedtls_platform_zeroize(pw, pw_len);
+        if (pw) secure_zeroize(pw, pw_len);
 
         if (ok) {
             ssh_out_begin(c, SSH_MSG_USERAUTH_SUCCESS);
@@ -1059,7 +1063,7 @@ static void serve_channels(ssh_conn_t *c) {
     if (rc_state.kick_requested || rc_state.shutdown_requested) {
         ssh_send_disconnect(c, SSH_DISCONNECT_BY_APPLICATION, "session terminated by administrator");
     }
-    mbedtls_platform_zeroize(ch, sizeof(*ch));
+    secure_zeroize(ch, sizeof(*ch));
     free(ch);
     free(inbuf);
 }

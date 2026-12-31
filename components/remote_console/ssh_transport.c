@@ -3,9 +3,7 @@
  * @brief Minimal SSH-2 server transport layer: version exchange, curve25519
  *        key exchange, ecdsa-sha2-nistp256 host key, AES-GCM packet protection.
  *
- * Deliberately small: every primitive comes from mbedTLS, which the firmware
- * already links for WPA3-SAE / WPA2-Enterprise, so the SSH server costs only
- * the protocol code itself.
+ * Deliberately small: cryptographic operations use the PSA Crypto API.
  */
 
 #include <string.h>
@@ -19,13 +17,7 @@
 #include "nvs.h"
 #include "lwip/sockets.h"
 
-#include "mbedtls/ecp.h"
-#include "mbedtls/ecdh.h"
-#include "mbedtls/ecdsa.h"
-#include "mbedtls/gcm.h"
-#include "mbedtls/sha256.h"
-#include "mbedtls/base64.h"
-#include "mbedtls/platform_util.h"
+#include "psa/crypto.h"
 
 #include "ssh_transport.h"
 #include "router_config.h"
@@ -71,7 +63,7 @@ static uint8_t s_hk_pub[65];     /* uncompressed point 04 || X || Y */
 /* ---- Connection ---- */
 
 typedef struct {
-    mbedtls_gcm_context gcm;
+    psa_key_id_t key_id;
     uint8_t iv[12];
     bool active;
 } ssh_dir_t;
@@ -101,13 +93,6 @@ struct ssh_conn {
 
 /* ---- Small helpers ---- */
 
-static int ssh_rng(void *ctx, unsigned char *buf, size_t len)
-{
-    (void)ctx;
-    esp_fill_random(buf, len);
-    return 0;
-}
-
 static inline void put32(uint8_t *p, uint32_t v)
 {
     p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v;
@@ -124,6 +109,33 @@ static void iv_increment(uint8_t iv[12])
     for (int i = 11; i >= 4; i--) {
         if (++iv[i] != 0) break;
     }
+}
+
+static void secure_zeroize(void *data, size_t len)
+{
+    volatile uint8_t *p = data;
+    while (len--) *p++ = 0;
+}
+
+static psa_status_t sha256(const void *data, size_t len, uint8_t out[32])
+{
+    size_t out_len = 0;
+    psa_status_t status = psa_crypto_init();
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_compute(PSA_ALG_SHA_256, data, len, out, 32, &out_len);
+    }
+    return status == PSA_SUCCESS && out_len == 32 ? PSA_SUCCESS : PSA_ERROR_GENERIC_ERROR;
+}
+
+static psa_status_t hash_string(psa_hash_operation_t *operation, const void *data, size_t len)
+{
+    uint8_t encoded_len[4];
+    put32(encoded_len, (uint32_t)len);
+    psa_status_t status = psa_hash_update(operation, encoded_len, sizeof(encoded_len));
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_update(operation, data, len);
+    }
+    return status;
 }
 
 /* ---- Builder / reader ---- */
@@ -271,37 +283,33 @@ static void put_hostkey_blob(ssh_out_t *o)
 
 static int hostkey_derive_pub(uint8_t priv[32], uint8_t pub[65], bool generate)
 {
-    mbedtls_ecp_group grp;
-    mbedtls_mpi d;
-    mbedtls_ecp_point Q;
-    size_t olen = 0;
-    int ret;
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_id_t key_id = PSA_KEY_ID_NULL;
+    size_t written = 0;
+    psa_status_t status = psa_crypto_init();
 
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_mpi_init(&d);
-    mbedtls_ecp_point_init(&Q);
-
-    ret = mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1);
-    if (ret == 0) {
-        if (generate) {
-            ret = mbedtls_ecp_gen_keypair(&grp, &d, &Q, ssh_rng, NULL);
-            if (ret == 0) ret = mbedtls_mpi_write_binary(&d, priv, 32);
-        } else {
-            ret = mbedtls_mpi_read_binary(&d, priv, 32);
-            if (ret == 0) ret = mbedtls_ecp_check_privkey(&grp, &d);
-            if (ret == 0) ret = mbedtls_ecp_mul(&grp, &Q, &d, &grp.G, ssh_rng, NULL);
-        }
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&attributes, 256);
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_EXPORT | PSA_KEY_USAGE_SIGN_HASH);
+    psa_set_key_algorithm(&attributes, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+    if (status == PSA_SUCCESS) {
+        status = generate ? psa_generate_key(&attributes, &key_id)
+                          : psa_import_key(&attributes, priv, 32, &key_id);
     }
-    if (ret == 0) {
-        ret = mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED,
-                                             &olen, pub, 65);
-        if (ret == 0 && olen != 65) ret = -1;
+    if (status == PSA_SUCCESS && generate) {
+        status = psa_export_key(key_id, priv, 32, &written);
+        if (status == PSA_SUCCESS && written != 32) status = PSA_ERROR_GENERIC_ERROR;
     }
-
-    mbedtls_ecp_point_free(&Q);
-    mbedtls_mpi_free(&d);
-    mbedtls_ecp_group_free(&grp);
-    return ret;
+    if (status == PSA_SUCCESS) {
+        status = psa_export_public_key(key_id, pub, 65, &written);
+        if (status == PSA_SUCCESS && written != 65) status = PSA_ERROR_GENERIC_ERROR;
+    }
+    if (key_id != PSA_KEY_ID_NULL) {
+        psa_status_t destroy_status = psa_destroy_key(key_id);
+        if (status == PSA_SUCCESS && destroy_status != PSA_SUCCESS) status = destroy_status;
+    }
+    psa_reset_key_attributes(&attributes);
+    return status;
 }
 
 esp_err_t ssh_hostkey_init(void)
@@ -328,7 +336,7 @@ esp_err_t ssh_hostkey_init(void)
     nvs_close(nvs);
 
     if (!s_hk_loaded) {
-        mbedtls_platform_zeroize(s_hk_priv, sizeof(s_hk_priv));
+        secure_zeroize(s_hk_priv, sizeof(s_hk_priv));
         ESP_LOGE(TAG, "SSH host key unavailable");
         return ESP_FAIL;
     }
@@ -346,13 +354,23 @@ void ssh_hostkey_fingerprint(char *out, size_t out_len)
     put_hostkey_blob(&o);
 
     uint8_t hash[32];
-    mbedtls_sha256(blob + 4, o.len - 4, hash, 0);
-
-    unsigned char b64[48];
-    size_t olen = 0;
-    if (mbedtls_base64_encode(b64, sizeof(b64), &olen, hash, sizeof(hash)) != 0) {
+    if (sha256(blob + 4, o.len - 4, hash) != PSA_SUCCESS) {
         snprintf(out, out_len, "(error)");
         return;
+    }
+    static const char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    unsigned char b64[48];
+    size_t olen = 0;
+    for (size_t i = 0; i < sizeof(hash); i += 3) {
+        uint32_t block = (uint32_t)hash[i] << 16;
+        size_t remaining = sizeof(hash) - i;
+        if (remaining > 1) block |= (uint32_t)hash[i + 1] << 8;
+        if (remaining > 2) block |= hash[i + 2];
+        b64[olen++] = alphabet[(block >> 18) & 0x3f];
+        b64[olen++] = alphabet[(block >> 12) & 0x3f];
+        b64[olen++] = remaining > 1 ? alphabet[(block >> 6) & 0x3f] : '=';
+        b64[olen++] = remaining > 2 ? alphabet[block & 0x3f] : '=';
     }
     while (olen > 0 && b64[olen - 1] == '=') olen--;   /* OpenSSH omits padding */
     b64[olen] = '\0';
@@ -426,13 +444,16 @@ esp_err_t ssh_out_send(ssh_conn_t *c)
 
     size_t total = 4 + packet_len;
     if (c->txd.active) {
-        if (mbedtls_gcm_crypt_and_tag(&c->txd.gcm, MBEDTLS_GCM_ENCRYPT, packet_len,
-                                      c->txd.iv, 12, t, 4, t + 4, t + 4,
-                                      16, t + total) != 0) {
+        size_t encrypted_len = 0;
+        psa_status_t status = psa_aead_encrypt(c->txd.key_id, PSA_ALG_GCM,
+                                               c->txd.iv, sizeof(c->txd.iv),
+                                               t, 4, t + 4, packet_len,
+                                               t + 4, packet_len + 16, &encrypted_len);
+        if (status != PSA_SUCCESS || encrypted_len != packet_len + 16) {
             return ESP_FAIL;
         }
         iv_increment(c->txd.iv);
-        total += 16;
+        total = 4 + encrypted_len;
     }
     c->tx_seq++;
     return send_all(c, t, total) == 0 ? ESP_OK : ESP_FAIL;
@@ -464,8 +485,11 @@ static int read_packet(ssh_conn_t *c, uint8_t **payload, int64_t deadline_us)
     if (r < 0) return r == SSH_ERR_TIMEOUT ? SSH_ERR_CLOSED : r;
 
     if (c->rxd.active) {
-        if (mbedtls_gcm_auth_decrypt(&c->rxd.gcm, plen, c->rxd.iv, 12, b, 4,
-                                     b + 4 + plen, 16, b + 4, b + 4) != 0) {
+        size_t decrypted_len = 0;
+        if (psa_aead_decrypt(c->rxd.key_id, PSA_ALG_GCM,
+                             c->rxd.iv, sizeof(c->rxd.iv),
+                             b, 4, b + 4, plen + tag, b + 4, plen,
+                             &decrypted_len) != PSA_SUCCESS || decrypted_len != plen) {
             ESP_LOGW(TAG, "Packet authentication failed");
             return SSH_ERR_PROTO;
         }
@@ -497,14 +521,6 @@ void ssh_send_disconnect(ssh_conn_t *c, uint32_t reason, const char *msg)
 
 /* ---- Key exchange ---- */
 
-static void hash_string(mbedtls_sha256_context *h, const void *data, size_t len)
-{
-    uint8_t l[4];
-    put32(l, (uint32_t)len);
-    mbedtls_sha256_update(h, l, 4);
-    mbedtls_sha256_update(h, data, len);
-}
-
 static esp_err_t send_kexinit(ssh_conn_t *c)
 {
     ssh_out_t *o = ssh_out_begin(c, SSH_MSG_KEXINIT);
@@ -530,33 +546,50 @@ static esp_err_t send_kexinit(ssh_conn_t *c)
 }
 
 /* Key derivation (RFC 4253 7.2): HASH(K || H || letter || session_id) */
-static void derive_key(const uint8_t *k_mpint, size_t k_len, const uint8_t h[32],
-                       char letter, const uint8_t sid[32], uint8_t out[32])
+static psa_status_t derive_key(const uint8_t *k_mpint, size_t k_len, const uint8_t h[32],
+                               char letter, const uint8_t sid[32], uint8_t out[32])
 {
-    mbedtls_sha256_context s;
-    mbedtls_sha256_init(&s);
-    mbedtls_sha256_starts(&s, 0);
-    mbedtls_sha256_update(&s, k_mpint, k_len);
-    mbedtls_sha256_update(&s, h, 32);
-    mbedtls_sha256_update(&s, (const uint8_t *)&letter, 1);
-    mbedtls_sha256_update(&s, sid, 32);
-    mbedtls_sha256_finish(&s, out);
-    mbedtls_sha256_free(&s);
+    uint8_t input[4 + 33 + 32 + 1 + 32];
+    if (k_len > 4 + 33) return PSA_ERROR_INVALID_ARGUMENT;
+    memcpy(input, k_mpint, k_len);
+    memcpy(input + k_len, h, 32);
+    input[k_len + 32] = (uint8_t)letter;
+    memcpy(input + k_len + 33, sid, 32);
+    psa_status_t status = sha256(input, k_len + 65, out);
+    secure_zeroize(input, sizeof(input));
+    return status;
 }
 
 static int set_keys(ssh_dir_t *d, const uint8_t *k_mpint, size_t k_len, const uint8_t h[32],
                     const uint8_t sid[32], char iv_letter, char key_letter, unsigned key_bits)
 {
     uint8_t buf[32];
-    derive_key(k_mpint, k_len, h, iv_letter, sid, buf);
+    psa_status_t status = derive_key(k_mpint, k_len, h, iv_letter, sid, buf);
+    if (status != PSA_SUCCESS) return status;
     memcpy(d->iv, buf, 12);
-    derive_key(k_mpint, k_len, h, key_letter, sid, buf);
-    mbedtls_gcm_free(&d->gcm);
-    mbedtls_gcm_init(&d->gcm);
-    int ret = mbedtls_gcm_setkey(&d->gcm, MBEDTLS_CIPHER_ID_AES, buf, key_bits);
-    mbedtls_platform_zeroize(buf, sizeof(buf));
-    d->active = (ret == 0);
-    return ret;
+    status = derive_key(k_mpint, k_len, h, key_letter, sid, buf);
+    if (status != PSA_SUCCESS) {
+        secure_zeroize(buf, sizeof(buf));
+        return status;
+    }
+    if (d->key_id != PSA_KEY_ID_NULL) {
+        status = psa_destroy_key(d->key_id);
+        if (status != PSA_SUCCESS) {
+            secure_zeroize(buf, sizeof(buf));
+            return status;
+        }
+        d->key_id = PSA_KEY_ID_NULL;
+    }
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+    psa_set_key_bits(&attributes, key_bits);
+    psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
+    psa_set_key_algorithm(&attributes, PSA_ALG_GCM);
+    status = psa_import_key(&attributes, buf, key_bits / 8, &d->key_id);
+    psa_reset_key_attributes(&attributes);
+    secure_zeroize(buf, sizeof(buf));
+    d->active = status == PSA_SUCCESS;
+    return status;
 }
 
 /* Wait for the next key-exchange packet of the given type. */
@@ -589,6 +622,17 @@ static esp_err_t do_kex(ssh_conn_t *c, uint8_t *ci, size_t ci_len, int64_t deadl
     bool initial = !c->have_session_id;
     bool skip_guess = false;
     int ret = -1;
+    uint8_t hval[32], buf[32], q_s[32], q_c[32], k[32] = {0};
+    uint8_t k_mpint[4 + 33], signature[64];
+    size_t k_mpint_len = 0, signature_len = 0;
+    psa_hash_operation_t exchange_hash = PSA_HASH_OPERATION_INIT;
+    psa_key_attributes_t ephemeral_attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_attributes_t signing_attributes = PSA_KEY_ATTRIBUTES_INIT;
+    psa_key_id_t ephemeral_key = PSA_KEY_ID_NULL;
+    psa_key_id_t signing_key = PSA_KEY_ID_NULL;
+    size_t public_len = 0, shared_len = 0;
+    psa_status_t status = PSA_SUCCESS;
+    bool hash_active = false;
 
     if (!c->kexinit_sent && send_kexinit(c) != ESP_OK) return ESP_FAIL;
 
@@ -631,27 +675,21 @@ static esp_err_t do_kex(ssh_conn_t *c, uint8_t *ci, size_t ci_len, int64_t deadl
     skip_guess = guess_follows && !(kex_first && hk_first);
 
     /* --- Exchange hash, part 1: V_C, V_S, I_C, I_S --- */
-    mbedtls_sha256_context h;
-    mbedtls_sha256_init(&h);
-    mbedtls_sha256_starts(&h, 0);
-    hash_string(&h, c->v_c, strlen(c->v_c));
-    hash_string(&h, SSH_VERSION_STR, sizeof(SSH_VERSION_STR) - 1);
-    hash_string(&h, ci, ci_len);
-    hash_string(&h, c->kexinit_s, c->kexinit_s_len);
-
-    /* --- Ephemeral curve25519 --- */
-    mbedtls_ecp_group grp;
-    mbedtls_mpi d, z, r, s;
-    mbedtls_ecp_point Q, Qc;
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_mpi_init(&d); mbedtls_mpi_init(&z);
-    mbedtls_mpi_init(&r); mbedtls_mpi_init(&s);
-    mbedtls_ecp_point_init(&Q); mbedtls_ecp_point_init(&Qc);
-
-    uint8_t q_s[32], q_c[32], k[32], hval[32], buf[32];
-    uint8_t k_mpint[4 + 33];
-    size_t k_mpint_len = 0;
-    size_t olen;
+    status = psa_crypto_init();
+    if (status == PSA_SUCCESS) status = psa_hash_setup(&exchange_hash, PSA_ALG_SHA_256);
+    hash_active = status == PSA_SUCCESS;
+    if (status == PSA_SUCCESS) status = hash_string(&exchange_hash, c->v_c, strlen(c->v_c));
+    if (status == PSA_SUCCESS) {
+        status = hash_string(&exchange_hash, SSH_VERSION_STR, sizeof(SSH_VERSION_STR) - 1);
+    }
+    if (status == PSA_SUCCESS) status = hash_string(&exchange_hash, ci, ci_len);
+    if (status == PSA_SUCCESS) {
+        status = hash_string(&exchange_hash, c->kexinit_s, c->kexinit_s_len);
+    }
+    if (status != PSA_SUCCESS) {
+        fail = "exchange hash setup failed";
+        goto out;
+    }
 
     uint8_t *p;
     int n = kex_wait(c, SSH_MSG_KEX_ECDH_INIT, &p, deadline, &skip_guess);
@@ -667,13 +705,23 @@ static esp_err_t do_kex(ssh_conn_t *c, uint8_t *ci, size_t ci_len, int64_t deadl
     memcpy(q_c, qc, 32);
 
     fail = "key agreement failed";
-    if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_CURVE25519) != 0 ||
-        mbedtls_ecp_gen_keypair(&grp, &d, &Q, ssh_rng, NULL) != 0 ||
-        mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED,
-                                       &olen, q_s, sizeof(q_s)) != 0 || olen != 32 ||
-        mbedtls_ecp_point_read_binary(&grp, &Qc, q_c, 32) != 0 ||
-        mbedtls_ecdh_compute_shared(&grp, &z, &Qc, &d, ssh_rng, NULL) != 0 ||
-        mbedtls_mpi_write_binary_le(&z, k, 32) != 0) {
+    psa_set_key_type(&ephemeral_attributes,
+                     PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY));
+    psa_set_key_bits(&ephemeral_attributes, 255);
+    psa_set_key_usage_flags(&ephemeral_attributes, PSA_KEY_USAGE_EXPORT | PSA_KEY_USAGE_DERIVE);
+    psa_set_key_algorithm(&ephemeral_attributes, PSA_ALG_ECDH);
+    status = psa_crypto_init();
+    if (status == PSA_SUCCESS) {
+        status = psa_generate_key(&ephemeral_attributes, &ephemeral_key);
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_export_public_key(ephemeral_key, q_s, sizeof(q_s), &public_len);
+    }
+    if (status == PSA_SUCCESS && public_len == sizeof(q_s)) {
+        status = psa_raw_key_agreement(PSA_ALG_ECDH, ephemeral_key, q_c, sizeof(q_c),
+                                       k, sizeof(k), &shared_len);
+    }
+    if (status != PSA_SUCCESS || public_len != sizeof(q_s) || shared_len != sizeof(k)) {
         goto out;
     }
     {
@@ -690,16 +738,27 @@ static esp_err_t do_kex(ssh_conn_t *c, uint8_t *ci, size_t ci_len, int64_t deadl
     }
 
     /* --- Exchange hash, part 2: K_S, Q_C, Q_S, K --- */
-    {
-        uint8_t blob[4 + 104];
-        ssh_out_t bo = { .p = blob, .len = 0, .cap = sizeof(blob) };
-        put_hostkey_blob(&bo);
-        mbedtls_sha256_update(&h, blob, bo.len);
+    uint8_t blob[4 + 104];
+    ssh_out_t bo = { .p = blob, .len = 0, .cap = sizeof(blob) };
+    put_hostkey_blob(&bo);
+    status = psa_hash_update(&exchange_hash, blob, bo.len);
+    if (status == PSA_SUCCESS) status = hash_string(&exchange_hash, q_c, sizeof(q_c));
+    if (status == PSA_SUCCESS) status = hash_string(&exchange_hash, q_s, sizeof(q_s));
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_update(&exchange_hash, k_mpint, k_mpint_len);
     }
-    hash_string(&h, q_c, 32);
-    hash_string(&h, q_s, 32);
-    mbedtls_sha256_update(&h, k_mpint, k_mpint_len);
-    mbedtls_sha256_finish(&h, hval);
+    if (status == PSA_SUCCESS) {
+        size_t hash_len = 0;
+        status = psa_hash_finish(&exchange_hash, hval, sizeof(hval), &hash_len);
+        hash_active = status != PSA_SUCCESS;
+        if (status == PSA_SUCCESS && hash_len != sizeof(hval)) {
+            status = PSA_ERROR_GENERIC_ERROR;
+        }
+    }
+    if (status != PSA_SUCCESS) {
+        fail = "exchange hash failed";
+        goto out;
+    }
 
     if (initial) {
         memcpy(c->session_id, hval, 32);
@@ -708,21 +767,21 @@ static esp_err_t do_kex(ssh_conn_t *c, uint8_t *ci, size_t ci_len, int64_t deadl
 
     /* --- Sign H with the host key (ECDSA over SHA-256(H)) --- */
     fail = "host key signature failed";
-    mbedtls_sha256(hval, 32, buf, 0);
-    mbedtls_ecp_group_free(&grp);
-    mbedtls_ecp_group_init(&grp);
-    mbedtls_mpi_free(&d);
-    mbedtls_mpi_init(&d);
-    if (mbedtls_ecp_group_load(&grp, MBEDTLS_ECP_DP_SECP256R1) != 0 ||
-        mbedtls_mpi_read_binary(&d, s_hk_priv, 32) != 0 ||
-        mbedtls_ecdsa_sign_det_ext(&grp, &r, &s, &d, buf, 32, MBEDTLS_MD_SHA256,
-                                   ssh_rng, NULL) != 0) {
+    psa_set_key_type(&signing_attributes,
+                     PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_SECP_R1));
+    psa_set_key_bits(&signing_attributes, 256);
+    psa_set_key_usage_flags(&signing_attributes, PSA_KEY_USAGE_SIGN_HASH);
+    psa_set_key_algorithm(&signing_attributes, PSA_ALG_ECDSA(PSA_ALG_SHA_256));
+    if (sha256(hval, sizeof(hval), buf) != PSA_SUCCESS ||
+        psa_import_key(&signing_attributes, s_hk_priv, sizeof(s_hk_priv),
+                       &signing_key) != PSA_SUCCESS ||
+        psa_sign_hash(signing_key, PSA_ALG_ECDSA(PSA_ALG_SHA_256), buf, sizeof(buf),
+                      signature, sizeof(signature), &signature_len) != PSA_SUCCESS ||
+        signature_len != sizeof(signature)) {
         goto out;
     }
-    uint8_t rb[32], sb[32];
-    if (mbedtls_mpi_write_binary(&r, rb, 32) != 0 || mbedtls_mpi_write_binary(&s, sb, 32) != 0) {
-        goto out;
-    }
+    psa_destroy_key(signing_key);
+    signing_key = PSA_KEY_ID_NULL;
 
     /* --- KEX_ECDH_REPLY: K_S, Q_S, signature --- */
     {
@@ -734,8 +793,8 @@ static esp_err_t do_kex(ssh_conn_t *c, uint8_t *ci, size_t ci_len, int64_t deadl
         ssh_put_cstr(o, ALG_HOSTKEY);
         uint8_t *inner_len = ssh_put_reserve(o, 4);
         size_t inner_start = o->len;
-        put_mpint(o, rb, 32);
-        put_mpint(o, sb, 32);
+        put_mpint(o, signature, 32);
+        put_mpint(o, signature + 32, 32);
         if (o->err) goto out;
         put32(inner_len, (uint32_t)(o->len - inner_start));
         put32(sig_len, (uint32_t)(o->len - sig_start));
@@ -767,14 +826,15 @@ out:
         ESP_LOGW(TAG, "Key exchange failed: %s", fail);
         ssh_send_disconnect(c, SSH_DISCONNECT_KEY_EXCHANGE_FAILED, fail);
     }
-    mbedtls_sha256_free(&h);
-    mbedtls_ecp_point_free(&Qc); mbedtls_ecp_point_free(&Q);
-    mbedtls_mpi_free(&s); mbedtls_mpi_free(&r);
-    mbedtls_mpi_free(&z); mbedtls_mpi_free(&d);
-    mbedtls_ecp_group_free(&grp);
-    mbedtls_platform_zeroize(k, sizeof(k));
-    mbedtls_platform_zeroize(k_mpint, sizeof(k_mpint));
-    mbedtls_platform_zeroize(hval, sizeof(hval));
+    if (signing_key != PSA_KEY_ID_NULL) psa_destroy_key(signing_key);
+    if (ephemeral_key != PSA_KEY_ID_NULL) psa_destroy_key(ephemeral_key);
+    if (hash_active) psa_hash_abort(&exchange_hash);
+    psa_reset_key_attributes(&signing_attributes);
+    psa_reset_key_attributes(&ephemeral_attributes);
+    secure_zeroize(k, sizeof(k));
+    secure_zeroize(k_mpint, sizeof(k_mpint));
+    secure_zeroize(signature, sizeof(signature));
+    secure_zeroize(hval, sizeof(hval));
     return ret == 0 ? ESP_OK : ESP_FAIL;
 }
 
@@ -796,8 +856,6 @@ ssh_conn_t *ssh_conn_new(int fd, ssh_abort_fn abort_fn)
     }
     c->fd = fd;
     c->abort_fn = abort_fn;
-    mbedtls_gcm_init(&c->rxd.gcm);
-    mbedtls_gcm_init(&c->txd.gcm);
 
     /* 1 s receive poll so kick/shutdown/timeouts are noticed; bounded sends */
     struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
@@ -810,14 +868,14 @@ ssh_conn_t *ssh_conn_new(int fd, ssh_abort_fn abort_fn)
 void ssh_conn_free(ssh_conn_t *c)
 {
     if (!c) return;
-    mbedtls_gcm_free(&c->rxd.gcm);
-    mbedtls_gcm_free(&c->txd.gcm);
+    if (c->rxd.key_id != PSA_KEY_ID_NULL) psa_destroy_key(c->rxd.key_id);
+    if (c->txd.key_id != PSA_KEY_ID_NULL) psa_destroy_key(c->txd.key_id);
     /* Wipe decrypted traffic (passwords, command output) from the heap */
-    mbedtls_platform_zeroize(c->rx, SSH_RX_BUF_SIZE);
-    mbedtls_platform_zeroize(c->tx, SSH_TX_BUF_SIZE);
+    secure_zeroize(c->rx, SSH_RX_BUF_SIZE);
+    secure_zeroize(c->tx, SSH_TX_BUF_SIZE);
     free(c->rx);
     free(c->tx);
-    mbedtls_platform_zeroize(c, sizeof(*c));
+    secure_zeroize(c, sizeof(*c));
     free(c);
 }
 
