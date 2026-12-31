@@ -1,4 +1,4 @@
-# Build the root hub for the encrypted ESP-NOW Layer 2 mesh.
+# Build the Root Node for the encrypted ESP-NOW Layer 2 mesh.
 CONFIG_ESPNOW_L2_TUNNEL=y
 CONFIG_ESPNOW_L2_HUB=y
 CONFIG_ESPNOW_L2_MESH=y

@@ -1,4 +1,4 @@
-# Build a relaying remote node for the encrypted ESP-NOW Layer 2 mesh.
+# Build a relaying Mesh Node for the encrypted ESP-NOW Layer 2 mesh.
 CONFIG_ESPNOW_L2_TUNNEL=y
 CONFIG_ESPNOW_L2_STAR_REMOTE=y
 CONFIG_ESPNOW_L2_MESH=y

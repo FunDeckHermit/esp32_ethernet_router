@@ -37,46 +37,47 @@ menu "Ethernet Downlink"
             Wi-Fi MAC address, or leave the peer MAC as broadcast.
 
     config ESPNOW_L2_HUB
-        bool "ESP-NOW Layer 2 hub (one-to-many)"
+        bool "ESP-NOW Layer 2 hub / root node (one-to-many)"
         default n
         depends on ESPNOW_L2_TUNNEL
         help
-            Hub role for a star topology. The hub accepts frames from multiple
-            remote nodes and broadcasts Ethernet-side frames to all remotes.
+            Hub role for a star topology. In mesh mode, this is the Root Node:
+            it accepts frames from multiple nodes and relays Ethernet-side frames.
 
     config ESPNOW_L2_HUB_WEB_UI
-        bool "Enable hub web UI on the Ethernet LAN"
+        bool "Enable hub / Root Node web UI on the Ethernet LAN"
         default y
         depends on ESPNOW_L2_HUB
         help
-            Give the hub an Ethernet DHCP-client address and expose its web UI
+            Give the hub / Root Node an Ethernet DHCP-client address and expose its web UI
             on the central LAN, including the open/pairing access policy.
 
     config ESPNOW_L2_STAR_REMOTE
-        bool "ESP-NOW Layer 2 star remote"
+        bool "ESP-NOW Layer 2 star remote / mesh node"
         default n
         depends on ESPNOW_L2_TUNNEL && !ESPNOW_L2_HUB
         help
-            Remote role for a star topology. With a broadcast peer MAC, it
-            discovers the hub from its ESP-NOW beacons.
+            Remote role for a star topology. In mesh mode, this is a Mesh Node.
+            With a broadcast peer MAC, it discovers the root node from beacons.
 
     config ESPNOW_L2_MESH
         bool "Forward ESP-NOW Layer 2 traffic as a mesh (max 4 hops)"
         default n
         depends on ESPNOW_L2_TUNNEL && (ESPNOW_L2_HUB || ESPNOW_L2_STAR_REMOTE)
         help
-            Relay encrypted Ethernet frames between nearby hub and remote nodes.
-            Configure one hub and all other devices as star remotes. Nodes flood
-            frames with duplicate suppression and a strict four-radio-hop limit.
+            Configure the hub-role image as the Root Node and the remote-role
+            image on all other Mesh Nodes. Frames are flooded with duplicate
+            suppression and a strict four-radio-hop limit. Unlike ESP-MESH-LITE,
+            this protocol does not establish or track parent-child associations.
 
     config ESPNOW_L2_PAIRING_REQUIRED
         bool "Require button pairing for ESP-NOW remotes"
         default n
         depends on ESPNOW_L2_HUB || ESPNOW_L2_STAR_REMOTE
         help
-            Reject unpaired remotes. Pair by pressing the pairing button on
-            both the hub and new remote within the pairing window. The hub's
-            paired remote list is stored in NVS.
+            Reject unpaired nodes. Pair by pressing the pairing button on
+            both the hub / Root Node and new remote / Mesh Node. The
+            authorized-node list is stored in NVS.
 
     config ESPNOW_L2_ENCRYPTION_REQUIRED
         bool "Encrypt ESP-NOW user data"

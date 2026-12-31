@@ -11,8 +11,8 @@ sdkconfig.release.w5500_s3
 sdkconfig.release.w5500_s3_espnow
 sdkconfig.release.w5500_s3_espnow_hub
 sdkconfig.release.w5500_s3_espnow_remote
-sdkconfig.release.w5500_s3_espnow_mesh_hub
-sdkconfig.release.w5500_s3_espnow_mesh_remote
+sdkconfig.release.w5500_s3_espnow_mesh_root_node
+sdkconfig.release.w5500_s3_espnow_mesh_node
 
 # Managed components (fetched by idf component manager)
 managed_components/

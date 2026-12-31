@@ -1846,10 +1846,19 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
     ESP_LOGI(TAG, "ESP-NOW v%lu Layer 2 tunnel on channel %d",
              (unsigned long)version, CONFIG_ESPNOW_L2_CHANNEL);
 #if ESPNOW_L2_IS_HUB
+#if ESPNOW_L2_IS_MESH
+    ESP_LOGI(TAG, "Root Node role: accepting Mesh Nodes and forwarding LAN frames");
+#else
     ESP_LOGI(TAG, "Hub role: accepting remote nodes and broadcasting Ethernet frames");
+#endif
 #elif ESPNOW_L2_IS_STAR_REMOTE
+#if ESPNOW_L2_IS_MESH
+    ESP_LOGI(TAG, "Mesh Node role: %s",
+             s_broadcast_peer ? "discovering Root Node" : "using configured Root Node");
+#else
     ESP_LOGI(TAG, "Star remote role: %s",
              s_broadcast_peer ? "waiting to discover hub" : "using configured hub peer");
+#endif
 #else
     ESP_LOGI(TAG, "Peer MAC: %02x:%02x:%02x:%02x:%02x:%02x",
              s_peer_mac[0], s_peer_mac[1], s_peer_mac[2],

@@ -54,6 +54,9 @@
 #ifndef CONFIG_ESPNOW_L2_ENCRYPTION_REQUIRED
 #define CONFIG_ESPNOW_L2_ENCRYPTION_REQUIRED 1
 #endif
+#ifndef CONFIG_ESPNOW_L2_MESH
+#define CONFIG_ESPNOW_L2_MESH 0
+#endif
 
 static const char *TAG = "HTTPServer";
 
@@ -3360,8 +3363,13 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
                     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                     "<title>ESP-NOW Access</title></head><body style='font:16px sans-serif;"
                     "max-width:760px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee'>"
-                    "<h1>ESP-NOW remote access</h1>"
+#if CONFIG_ESPNOW_L2_MESH
+                    "<h1>ESP-NOW root node access</h1>"
+                    "<p>Configure onboarding and user-data privacy for the whole mesh network.</p>"
+#else
+                    "<h1>ESP-NOW hub access</h1>"
                     "<p>Configure remote onboarding and user-data privacy for the whole network.</p>"
+#endif
                     "<form method='post' action='/espnow'>",
                HTTPD_RESP_USE_STRLEN);
     SEND_CHUNK(req, policy == 0
@@ -3392,8 +3400,13 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
                HTTPD_RESP_USE_STRLEN);
     char status[768];
     snprintf(status, sizeof(status),
+#if CONFIG_ESPNOW_L2_MESH
+             "<p>Paired mesh nodes: %u of 16</p>"
+             "<p>Pairing uses the configured active-low button on the Root Node and joining Mesh Node. "
+#else
              "<p>Remembered remotes: %u of 16</p>"
              "<p>Pairing uses the configured active-low button on the hub and new remote. "
+#endif
              "Press both within 60 seconds; the pairing LED blinks while the window is open. "
              "After pairing, the LED stays on. Pairing is MAC allow-listing, not authentication. "
              "Key exchange is visible over the air; encrypted user data uses ephemeral "
