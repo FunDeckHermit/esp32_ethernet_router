@@ -859,7 +859,7 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
             ESP_LOGI(TAG, "STA regular connection");
             strlcpy((char*)wifi_config.sta.password, passwd, sizeof(wifi_config.sta.password));
         }
-        ESP_ERROR_CHECK(esp_wifi_set_config(ESP_IF_WIFI_STA, &wifi_config));
+        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
         if(strlen(ent_username) != 0) {
             ESP_LOGI(TAG, "STA enterprise connection");
             if(strlen(ent_identity) != 0) {
@@ -894,7 +894,7 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
 #if CONFIG_STA_ETH_L2_GATEWAY
             ESP_LOGW(TAG, "Configured STA MAC is ignored in Layer 2 gateway mode");
 #else
-            ESP_ERROR_CHECK(esp_wifi_set_mac(ESP_IF_WIFI_STA, mac));
+            ESP_ERROR_CHECK(esp_wifi_set_mac(WIFI_IF_STA, mac));
 #endif
         }
     }

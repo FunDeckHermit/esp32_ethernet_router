@@ -124,7 +124,7 @@ static esp_err_t esp_wireguard_peer_init(const wireguard_config_t *config, struc
 
     peer->public_key = config->public_key;
     if (config->preshared_key != NULL) {
-        size_t len;
+        size_t len = 0;
         int res;
 
         ESP_LOGI(TAG, "using preshared_key");
