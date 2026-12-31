@@ -60,7 +60,7 @@
 static struct netif wg_netif_struct = {0};
 static struct netif *wg_netif = NULL;
 static struct wireguardif_peer peer = {0};
-static uint8_t wireguard_peer_index = WIREGUARDIF_INVALID_INDEX;
+static uint8_t s_wireguard_peer_index = WIREGUARDIF_INVALID_INDEX;
 static uint8_t preshared_key_decoded[WG_KEY_LEN];
 
 static int base64_value(unsigned char c)
@@ -481,8 +481,8 @@ esp_err_t esp_wireguard_connect(wireguard_ctx_t *ctx)
         }
 
         /* Register the new WireGuard peer with the network interface */
-        lwip_err = wireguardif_add_peer(wg_netif, &peer, &wireguard_peer_index);
-        if (lwip_err != ERR_OK || wireguard_peer_index == WIREGUARDIF_INVALID_INDEX) {
+        lwip_err = wireguardif_add_peer(wg_netif, &peer, &s_wireguard_peer_index);
+        if (lwip_err != ERR_OK || s_wireguard_peer_index == WIREGUARDIF_INVALID_INDEX) {
             ESP_LOGE(TAG, "wireguardif_add_peer: %i", lwip_err);
             err = ESP_FAIL;
             goto fail;
@@ -494,7 +494,7 @@ esp_err_t esp_wireguard_connect(wireguard_ctx_t *ctx)
     }
 
     ESP_LOGI(TAG, "Connecting to %s:%i", ctx->config->endpoint, ctx->config->port);
-    lwip_err = wireguardif_connect(wg_netif, wireguard_peer_index);
+    lwip_err = wireguardif_connect(wg_netif, s_wireguard_peer_index);
     if (lwip_err != ERR_OK) {
         ESP_LOGE(TAG, "wireguardif_connect: %i", lwip_err);
         err = ESP_FAIL;
@@ -513,8 +513,8 @@ esp_err_t esp_wireguard_update_endpoint(wireguard_ctx_t *ctx, const ip_addr_t *i
 
     /* update_endpoint only stores the configured address, connect makes it the
        active one. The timer then sends the next handshake there. */
-    if (wireguardif_update_endpoint(ctx->netif, wireguard_peer_index, ip, port) != ERR_OK ||
-        wireguardif_connect(ctx->netif, wireguard_peer_index) != ERR_OK) {
+    if (wireguardif_update_endpoint(ctx->netif, s_wireguard_peer_index, ip, port) != ERR_OK ||
+        wireguardif_connect(ctx->netif, s_wireguard_peer_index) != ERR_OK) {
         return ESP_FAIL;
     }
     return ESP_OK;
@@ -550,17 +550,17 @@ esp_err_t esp_wireguard_disconnect(wireguard_ctx_t *ctx)
     netif_set_ipaddr(ctx->netif, IP4_ADDR_ANY4);
     ctx->netif->state = device;
 
-    lwip_err = wireguardif_disconnect(ctx->netif, wireguard_peer_index);
+    lwip_err = wireguardif_disconnect(ctx->netif, s_wireguard_peer_index);
     if (lwip_err != ERR_OK) {
-        ESP_LOGW(TAG, "wireguardif_disconnect: peer_index: %" PRIu8 " err: %i", wireguard_peer_index, lwip_err);
+        ESP_LOGW(TAG, "wireguardif_disconnect: peer_index: %" PRIu8 " err: %i", s_wireguard_peer_index, lwip_err);
     }
 
-    lwip_err = wireguardif_remove_peer(ctx->netif, wireguard_peer_index);
+    lwip_err = wireguardif_remove_peer(ctx->netif, s_wireguard_peer_index);
     if (lwip_err != ERR_OK) {
-        ESP_LOGW(TAG, "wireguardif_remove_peer: peer_index: %" PRIu8 " err: %i", wireguard_peer_index, lwip_err);
+        ESP_LOGW(TAG, "wireguardif_remove_peer: peer_index: %" PRIu8 " err: %i", s_wireguard_peer_index, lwip_err);
     }
 
-    wireguard_peer_index = WIREGUARDIF_INVALID_INDEX;
+    s_wireguard_peer_index = WIREGUARDIF_INVALID_INDEX;
     wireguardif_shutdown(ctx->netif);
     netif_remove(ctx->netif);
     wireguardif_fini(ctx->netif);
@@ -584,7 +584,7 @@ esp_err_t esp_wireguardif_peer_is_up(wireguard_ctx_t *ctx)
 
     lwip_err = wireguardif_peer_is_up(
             ctx->netif,
-            wireguard_peer_index,
+            s_wireguard_peer_index,
             &peer.endpoint_ip,
             &peer.endport_port);
 
