@@ -183,6 +183,8 @@ esp_eth_handle_t eth_handle = NULL;
 
 static const char *TAG = "ESP32 Ethernet Router";
 
+char *param_set_default(const char *def_val);
+
 #if CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI
 static bool espnow_hub_web_started;
 
