@@ -37,7 +37,7 @@
 #include "lwip/lwip_napt.h"
 #include "lwip/sockets.h"
 
-#include "mbedtls/sha256.h"
+#include "psa/crypto.h"
 #include "esp_random.h"
 
 #if SOC_TEMP_SENSOR_SUPPORTED
@@ -1194,16 +1194,31 @@ static int pw_hex_to_bytes(const char *src, uint8_t *dst, size_t len)
     return 0;
 }
 
-static void pw_compute_hash(const uint8_t *salt, size_t salt_len,
-                            const char *plaintext, uint8_t *hash_out)
+static esp_err_t pw_compute_hash(const uint8_t *salt, size_t salt_len,
+                                 const char *plaintext, uint8_t *hash_out)
 {
-    mbedtls_sha256_context ctx;
-    mbedtls_sha256_init(&ctx);
-    mbedtls_sha256_starts(&ctx, 0);  /* 0 = SHA-256 (not 224) */
-    mbedtls_sha256_update(&ctx, salt, salt_len);
-    mbedtls_sha256_update(&ctx, (const uint8_t *)plaintext, strlen(plaintext));
-    mbedtls_sha256_finish(&ctx, hash_out);
-    mbedtls_sha256_free(&ctx);
+    psa_hash_operation_t operation = PSA_HASH_OPERATION_INIT;
+    size_t hash_len = 0;
+    psa_status_t status = psa_crypto_init();
+
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_setup(&operation, PSA_ALG_SHA_256);
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_update(&operation, salt, salt_len);
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_update(&operation, (const uint8_t *)plaintext, strlen(plaintext));
+    }
+    if (status == PSA_SUCCESS) {
+        status = psa_hash_finish(&operation, hash_out, PW_HASH_LEN, &hash_len);
+    }
+    if (status != PSA_SUCCESS || hash_len != PW_HASH_LEN) {
+        psa_hash_abort(&operation);
+        ESP_LOGE(TAG, "PSA SHA-256 password hashing failed: %d", (int)status);
+        return ESP_FAIL;
+    }
+    return ESP_OK;
 }
 
 bool is_web_password_set(void)
@@ -1242,7 +1257,10 @@ bool verify_web_password(const char *plaintext)
             free(stored);
             return false;
         }
-        pw_compute_hash(salt, PW_SALT_LEN, plaintext, computed_hash);
+        if (pw_compute_hash(salt, PW_SALT_LEN, plaintext, computed_hash) != ESP_OK) {
+            free(stored);
+            return false;
+        }
         free(stored);
 
         /* Constant-time comparison */
@@ -1317,7 +1335,10 @@ esp_err_t set_web_password_hashed(const char *plaintext)
 
     uint8_t salt[PW_SALT_LEN], hash[PW_HASH_LEN];
     esp_fill_random(salt, PW_SALT_LEN);
-    pw_compute_hash(salt, PW_SALT_LEN, plaintext, hash);
+    esp_err_t err = pw_compute_hash(salt, PW_SALT_LEN, plaintext, hash);
+    if (err != ESP_OK) {
+        return err;
+    }
 
     /* Format: "salt_hex:hash_hex" */
     char buf[PW_SALT_LEN * 2 + 1 + PW_HASH_LEN * 2 + 1];
