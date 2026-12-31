@@ -48,6 +48,10 @@
 #include "esp_app_format.h"
 #include "esp_app_desc.h"
 
+#ifndef CONFIG_ESPNOW_L2_PAIRING_REQUIRED
+#define CONFIG_ESPNOW_L2_PAIRING_REQUIRED 0
+#endif
+
 static const char *TAG = "HTTPServer";
 
 /* Stream one HTTP chunk and abort the handler immediately if the send fails.
