@@ -69,6 +69,15 @@ menu "Ethernet Downlink"
             both the hub and new remote within the pairing window. The hub's
             paired remote list is stored in NVS.
 
+    config ESPNOW_L2_ENCRYPTION_REQUIRED
+        bool "Encrypt ESP-NOW user data"
+        default y
+        depends on ESPNOW_L2_TUNNEL
+        help
+            Encrypt Ethernet user frames with ephemeral X25519 keys and
+            WireGuard's ChaCha20-Poly1305 primitive. Setup/key-exchange
+            messages remain unencrypted.
+
     config ESPNOW_L2_PAIR_BUTTON_GPIO
         int "Pairing button GPIO (active low, -1 to disable)"
         default -1

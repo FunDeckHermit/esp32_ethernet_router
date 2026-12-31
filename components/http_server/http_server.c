@@ -51,6 +51,9 @@
 #ifndef CONFIG_ESPNOW_L2_PAIRING_REQUIRED
 #define CONFIG_ESPNOW_L2_PAIRING_REQUIRED 0
 #endif
+#ifndef CONFIG_ESPNOW_L2_ENCRYPTION_REQUIRED
+#define CONFIG_ESPNOW_L2_ENCRYPTION_REQUIRED 1
+#endif
 
 static const char *TAG = "HTTPServer";
 
@@ -3209,12 +3212,15 @@ static httpd_uri_t monitoringp = {
 #if CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI
 #define ESPNOW_POLICY_NAMESPACE "espnow_l2"
 #define ESPNOW_POLICY_KEY "require_pair"
+#define ESPNOW_POLICY_ENCRYPT_KEY "encrypt_data"
 #define ESPNOW_REMOTE_LIST_KEY "remote_macs"
 #define ESPNOW_POLICY_MAC_LEN 6
 
-static esp_err_t read_espnow_policy(uint8_t *policy, size_t *paired_count)
+static esp_err_t read_espnow_policy(uint8_t *policy, uint8_t *encrypt_data,
+                                    size_t *paired_count)
 {
     *policy = CONFIG_ESPNOW_L2_PAIRING_REQUIRED ? 1 : 0;
+    *encrypt_data = CONFIG_ESPNOW_L2_ENCRYPTION_REQUIRED ? 1 : 0;
     *paired_count = 0;
     nvs_handle_t nvs;
     esp_err_t err = nvs_open(ESPNOW_POLICY_NAMESPACE, NVS_READONLY, &nvs);
@@ -3233,6 +3239,20 @@ static esp_err_t read_espnow_policy(uint8_t *policy, size_t *paired_count)
         *policy = stored_policy;
     } else if (err == ESP_OK) {
         err = ESP_ERR_INVALID_RESPONSE;
+    }
+
+    if (err == ESP_OK) {
+        uint8_t stored_encryption = *encrypt_data;
+        esp_err_t encryption_err = nvs_get_u8(nvs, ESPNOW_POLICY_ENCRYPT_KEY,
+                                               &stored_encryption);
+        if (encryption_err == ESP_ERR_NVS_NOT_FOUND) {
+            encryption_err = ESP_OK;
+        } else if (encryption_err == ESP_OK && stored_encryption <= 1) {
+            *encrypt_data = stored_encryption;
+        } else if (encryption_err == ESP_OK) {
+            encryption_err = ESP_ERR_INVALID_RESPONSE;
+        }
+        err = encryption_err;
     }
 
     size_t list_length = 0;
@@ -3273,11 +3293,20 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
         }
         body[received] = '\0';
         char policy_value[16];
+        char encryption_value[16];
         if (httpd_query_key_value(body, "policy", policy_value,
                                   sizeof(policy_value)) != ESP_OK ||
             (strcmp(policy_value, "open") != 0 &&
              strcmp(policy_value, "pair") != 0)) {
             httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown pairing policy");
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (httpd_query_key_value(body, "encryption", encryption_value,
+                                  sizeof(encryption_value)) != ESP_OK ||
+            (strcmp(encryption_value, "on") != 0 &&
+             strcmp(encryption_value, "off") != 0)) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                "Unknown ESP-NOW data encryption policy");
             return ESP_ERR_INVALID_ARG;
         }
         if (strcmp(policy_value, "pair") == 0 &&
@@ -3292,6 +3321,10 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
         if (err == ESP_OK) {
             err = nvs_set_u8(nvs, ESPNOW_POLICY_KEY,
                              strcmp(policy_value, "pair") == 0 ? 1 : 0);
+            if (err == ESP_OK) {
+                err = nvs_set_u8(nvs, ESPNOW_POLICY_ENCRYPT_KEY,
+                                 strcmp(encryption_value, "on") == 0 ? 1 : 0);
+            }
             if (err == ESP_OK) {
                 err = nvs_commit(nvs);
             }
@@ -3311,8 +3344,9 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
     }
 
     uint8_t policy;
+    uint8_t encrypt_data;
     size_t paired_count;
-    esp_err_t err = read_espnow_policy(&policy, &paired_count);
+    esp_err_t err = read_espnow_policy(&policy, &encrypt_data, &paired_count);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Could not read ESP-NOW access policy: %s",
                  esp_err_to_name(err));
@@ -3327,7 +3361,7 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
                     "<title>ESP-NOW Access</title></head><body style='font:16px sans-serif;"
                     "max-width:760px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee'>"
                     "<h1>ESP-NOW remote access</h1>"
-                    "<p>Choose whether this hub accepts any remote or requires button pairing.</p>"
+                    "<p>Configure remote onboarding and user-data privacy for the whole network.</p>"
                     "<form method='post' action='/espnow'>",
                HTTPD_RESP_USE_STRLEN);
     SEND_CHUNK(req, policy == 0
@@ -3344,16 +3378,29 @@ static esp_err_t espnow_policy_handler(httpd_req_t *req)
                         "(no pairing button GPIO configured)</label><br>",
                    HTTPD_RESP_USE_STRLEN);
     }
+    SEND_CHUNK(req, "<h2>ESP-NOW user-data encryption</h2>",
+               HTTPD_RESP_USE_STRLEN);
+    SEND_CHUNK(req, encrypt_data != 0
+                    ? "<label><input type='radio' name='encryption' value='on' checked> On (recommended)</label><br>"
+                    : "<label><input type='radio' name='encryption' value='on'> On (recommended)</label><br>",
+               HTTPD_RESP_USE_STRLEN);
+    SEND_CHUNK(req, encrypt_data == 0
+                    ? "<label><input type='radio' name='encryption' value='off' checked> Off</label><br>"
+                    : "<label><input type='radio' name='encryption' value='off'> Off</label><br>",
+               HTTPD_RESP_USE_STRLEN);
     SEND_CHUNK(req, "<button type='submit'>Save policy</button></form>",
                HTTPD_RESP_USE_STRLEN);
-    char status[384];
+    char status[512];
     snprintf(status, sizeof(status),
              "<p>Remembered remotes: %u of 16</p>"
              "<p>Pairing uses the configured active-low button on the hub and new remote. "
              "Press both within 60 seconds; the pairing LED blinks while the window is open. "
-             "After pairing, the LED stays on. This is MAC allow-listing, not cryptographic "
-             "authentication.</p><p><a href='/'>Back</a></p></body></html>",
-             (unsigned)paired_count);
+             "After pairing, the LED stays on. Pairing is MAC allow-listing, not authentication. "
+             "Key exchange is visible over the air; encrypted user data uses ephemeral "
+             "X25519-derived ChaCha20-Poly1305 keys. This protects against passive capture, "
+             "not active man-in-the-middle attacks.</p>"
+             "<p>Encryption policy: %s</p><p><a href='/'>Back</a></p></body></html>",
+             (unsigned)paired_count, encrypt_data ? "on" : "off");
     SEND_CHUNK(req, status, HTTPD_RESP_USE_STRLEN);
     return httpd_resp_sendstr_chunk(req, NULL);
 }

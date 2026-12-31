@@ -39,17 +39,20 @@ It transports complete Ethernet frames (up to 1518 bytes), including non-IP traf
 
 Use the **ESP-NOW hub** image on exactly one device and the **ESP-NOW remote** image on each other device. All devices must use the same ESP-NOW channel and support ESP-NOW v2. The hub broadcasts downstream traffic, so ESP-NOW is a low-throughput, best-effort radio link compared with Ethernet; airtime and throughput are shared by all remotes. This mode does not associate with a Wi-Fi access point, clone Ethernet MAC addresses, or provide IP routing, NAT, or DHCP. The W5500's hardware limitations on reception of some non-IP multicast frames also apply.
 
-The older point-to-point ESP-NOW image remains available for a two-device link. None of the tunnel modes configure ESP-NOW encryption; broadcast discovery and unicast MAC filtering are not authentication. Do not use the tunnel on an untrusted or sensitive network.
+The older point-to-point ESP-NOW image remains available for a two-device link. Ethernet user frames are encrypted by default, per radio link, using ephemeral X25519 keys and the WireGuard library's BLAKE2s and ChaCha20-Poly1305 primitives. Setup traffic, including public-key exchange, remains unencrypted. This protects against passive capture of user frames, but does not authenticate peers against an active man-in-the-middle and is not an interoperable WireGuard tunnel. The hub UI can disable data encryption for the whole star network.
 
 ### Hub remote access policy
 
 The hub supports **open** onboarding or **button pairing**. The hub web UI runs
 on the hub's Ethernet DHCP address on the central LAN; open `http://<hub-ip>/espnow`
-to choose the policy. Open mode accepts any remote. In button-pairing mode,
+to choose the onboarding policy and enable or disable user-data encryption across
+the star network. Encryption is on by default. Open mode accepts any remote.
+In button-pairing mode,
 press the configured button on both the hub and new remote within the 60-second
 pairing window. The hub remembers paired remote MAC addresses in NVS, so they
 can reconnect without pairing again. This is an access filter, not cryptographic
-authentication.
+authentication. Public-key setup messages are sent in the clear; captured user
+frames remain encrypted while the encryption policy is on.
 
 The ESP32-S3 release profiles default to pairing button GPIO 0 and status LED
 GPIO 47. Check these pins against your board and configure them in menuconfig

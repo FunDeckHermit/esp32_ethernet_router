@@ -12,6 +12,7 @@
 #include "esp_eth.h"
 #include "esp_now.h"
 #include "esp_wifi.h"
+#include "esp_wireguard.h"
 #include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
@@ -29,6 +30,9 @@
 #endif
 #ifndef CONFIG_ESPNOW_L2_PAIRING_REQUIRED
 #define CONFIG_ESPNOW_L2_PAIRING_REQUIRED 0
+#endif
+#ifndef CONFIG_ESPNOW_L2_ENCRYPTION_REQUIRED
+#define CONFIG_ESPNOW_L2_ENCRYPTION_REQUIRED 1
 #endif
 #ifndef CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO
 #define CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO -1
@@ -48,6 +52,9 @@
 #define ESPNOW_L2_HEADER_LEN 10
 #define ESPNOW_L2_CHUNK_LEN (ESP_NOW_MAX_DATA_LEN_V2 - ESPNOW_L2_HEADER_LEN)
 #define ESPNOW_L2_MAX_FRAME_LEN 1518
+#define ESPNOW_L2_ENCRYPTED_HEADER_LEN (ESPNOW_L2_HEADER_LEN + sizeof(uint64_t))
+#define ESPNOW_L2_ENCRYPTED_CHUNK_LEN \
+    (ESP_NOW_MAX_DATA_LEN_V2 - ESPNOW_L2_ENCRYPTED_HEADER_LEN - 16)
 #define ESPNOW_L2_TX_TIMEOUT_MS 100
 #define ESPNOW_L2_TX_RETRIES 3
 #define ESPNOW_L2_REASSEMBLY_TIMEOUT_MS 250
@@ -61,8 +68,11 @@
 #define ESPNOW_L2_HUB_BEACON 1
 #define ESPNOW_L2_PAIR_REQUEST 2
 #define ESPNOW_L2_PAIR_ACCEPT 3
+#define ESPNOW_L2_KEY_HELLO 4
+#define ESPNOW_L2_ENCRYPTED_FRAME 5
 #define ESPNOW_L2_NVS_NAMESPACE "espnow_l2"
 #define ESPNOW_L2_NVS_PAIR_REQUIRED "require_pair"
+#define ESPNOW_L2_NVS_ENCRYPT_DATA "encrypt_data"
 #define ESPNOW_L2_NVS_REMOTE_LIST "remote_macs"
 #define ESPNOW_L2_NVS_REMOTE_PAIRED "remote_paired"
 #define ESPNOW_L2_NVS_HUB_MAC "hub_mac"
@@ -81,6 +91,7 @@ typedef struct {
     uint16_t frame_length;
     uint8_t fragment_count;
     uint8_t fragments_received;
+    bool encrypted;
     TickType_t last_fragment;
     uint8_t buffer[ESPNOW_L2_MAX_FRAME_LEN];
 } espnow_l2_rx_context_t;
@@ -88,6 +99,18 @@ typedef struct {
 typedef struct {
     uint8_t destination[ESP_NOW_ETH_ALEN];
 } espnow_l2_control_t;
+
+typedef struct {
+    bool active;
+    bool keys_ready;
+    uint8_t mac[ESP_NOW_ETH_ALEN];
+    char public_key[ESP_WIREGUARD_KEY_B64_SIZE];
+    uint8_t tx_key[32];
+    uint8_t rx_key[32];
+    uint64_t tx_counter;
+    uint64_t rx_highest;
+    uint64_t rx_bitmap;
+} espnow_l2_security_peer_t;
 
 static esp_eth_handle_t s_eth_handle;
 static QueueHandle_t s_tx_queue;
@@ -109,6 +132,12 @@ static bool s_peer_known;
 static portMUX_TYPE s_peer_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t s_allowed_remotes[ESPNOW_L2_MAX_REMOTES][ESP_NOW_ETH_ALEN];
 static size_t s_allowed_remote_count;
+static espnow_l2_security_peer_t s_security_peers[ESPNOW_L2_MAX_REMOTES];
+static portMUX_TYPE s_security_lock = portMUX_INITIALIZER_UNLOCKED;
+static char s_private_key[ESP_WIREGUARD_KEY_B64_SIZE];
+static char s_public_key[ESP_WIREGUARD_KEY_B64_SIZE];
+static bool s_data_encryption_required = CONFIG_ESPNOW_L2_ENCRYPTION_REQUIRED != 0;
+static TickType_t s_next_key_hello;
 static bool s_pairing_dirty;
 static bool s_remote_paired;
 static bool s_remote_pairing_dirty;
@@ -181,6 +210,22 @@ static void write_be16(uint8_t *buffer, uint16_t value)
     buffer[1] = (uint8_t)value;
 }
 
+static uint64_t read_le64(const uint8_t *buffer)
+{
+    uint64_t value = 0;
+    for (size_t i = 0; i < sizeof(value); i++) {
+        value |= (uint64_t)buffer[i] << (8U * i);
+    }
+    return value;
+}
+
+static void write_le64(uint8_t *buffer, uint64_t value)
+{
+    for (size_t i = 0; i < sizeof(value); i++) {
+        buffer[i] = (uint8_t)(value >> (8U * i));
+    }
+}
+
 static bool copy_peer_mac(uint8_t mac[ESP_NOW_ETH_ALEN])
 {
     bool known;
@@ -250,6 +295,15 @@ static bool pairing_is_required(void)
     bool required;
     portENTER_CRITICAL(&s_peer_lock);
     required = s_pairing_required;
+    portEXIT_CRITICAL(&s_peer_lock);
+    return required;
+}
+
+static bool data_encryption_is_required(void)
+{
+    bool required;
+    portENTER_CRITICAL(&s_peer_lock);
+    required = s_data_encryption_required;
     portEXIT_CRITICAL(&s_peer_lock);
     return required;
 }
@@ -360,6 +414,19 @@ static esp_err_t load_pairing_state(void)
         s_pairing_required = require_pairing != 0;
     } else if (err == ESP_OK) {
         err = ESP_ERR_INVALID_RESPONSE;
+    }
+    uint8_t encrypt_data = s_data_encryption_required ? 1 : 0;
+    if (err == ESP_OK) {
+        esp_err_t encryption_err =
+            nvs_get_u8(nvs, ESPNOW_L2_NVS_ENCRYPT_DATA, &encrypt_data);
+        if (encryption_err == ESP_ERR_NVS_NOT_FOUND) {
+            encryption_err = ESP_OK;
+        } else if (encryption_err == ESP_OK && encrypt_data <= 1) {
+            s_data_encryption_required = encrypt_data != 0;
+        } else if (encryption_err == ESP_OK) {
+            encryption_err = ESP_ERR_INVALID_RESPONSE;
+        }
+        err = encryption_err;
     }
     if (err == ESP_OK) {
         size_t length = sizeof(s_allowed_remotes);
@@ -520,17 +587,36 @@ static void refresh_hub_pairing_policy(void)
         return;
     }
     uint8_t required = 0;
-    err = nvs_get_u8(nvs, ESPNOW_L2_NVS_PAIR_REQUIRED, &required);
-    nvs_close(nvs);
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
-        return;
+    bool have_pairing_policy = false;
+    esp_err_t pairing_err = nvs_get_u8(nvs, ESPNOW_L2_NVS_PAIR_REQUIRED, &required);
+    if (pairing_err == ESP_ERR_NVS_NOT_FOUND) {
+        pairing_err = ESP_OK;
+    } else if (pairing_err == ESP_OK) {
+        have_pairing_policy = true;
+        if (required > 1) pairing_err = ESP_ERR_INVALID_RESPONSE;
     }
-    if (err != ESP_OK || required > 1) {
-        ESP_LOGE(TAG, "Invalid pairing policy in NVS");
+    uint8_t encrypt_data = data_encryption_is_required() ? 1 : 0;
+    bool have_encryption_policy = false;
+    esp_err_t encryption_err =
+        nvs_get_u8(nvs, ESPNOW_L2_NVS_ENCRYPT_DATA, &encrypt_data);
+    if (encryption_err == ESP_ERR_NVS_NOT_FOUND) {
+        encryption_err = ESP_OK;
+    } else if (encryption_err == ESP_OK) {
+        have_encryption_policy = true;
+        if (encrypt_data > 1) encryption_err = ESP_ERR_INVALID_RESPONSE;
+    }
+    nvs_close(nvs);
+    if (pairing_err != ESP_OK || encryption_err != ESP_OK) {
+        ESP_LOGE(TAG, "Invalid ESP-NOW access policy in NVS");
         return;
     }
     portENTER_CRITICAL(&s_peer_lock);
-    s_pairing_required = required != 0;
+    if (have_pairing_policy) {
+        s_pairing_required = required != 0;
+    }
+    if (have_encryption_policy) {
+        s_data_encryption_required = encrypt_data != 0;
+    }
     portEXIT_CRITICAL(&s_peer_lock);
 #endif
 }
@@ -649,30 +735,25 @@ static void send_done_callback(const esp_now_send_info_t *tx_info,
     xSemaphoreGive(s_send_done);
 }
 
-static bool send_fragment(const uint8_t *data, size_t length)
+static bool send_fragment_to_peer(const uint8_t peer_mac[ESP_NOW_ETH_ALEN],
+                                 const uint8_t *data,
+                                 size_t length)
 {
-    uint8_t peer_mac[ESP_NOW_ETH_ALEN];
-    if (ESPNOW_L2_IS_HUB) {
-        memcpy(peer_mac, s_tx_mac, sizeof(peer_mac));
-    } else if (ESPNOW_L2_IS_STAR_REMOTE) {
-        if (!copy_peer_mac(peer_mac)) {
+    if (!esp_now_is_peer_exist(peer_mac)) {
+        esp_now_peer_info_t peer = { 0 };
+        memcpy(peer.peer_addr, peer_mac, sizeof(peer.peer_addr));
+        peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
+        peer.ifidx = WIFI_IF_STA;
+        esp_err_t err = esp_now_add_peer(&peer);
+        if (err != ESP_OK && err != ESP_ERR_ESPNOW_EXIST) {
+            ESP_LOGW(TAG, "Could not add ESP-NOW peer: %s", esp_err_to_name(err));
             return false;
         }
-        if (!esp_now_is_peer_exist(peer_mac)) {
-            esp_now_peer_info_t peer = { 0 };
-            memcpy(peer.peer_addr, peer_mac, sizeof(peer.peer_addr));
-            peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
-            peer.ifidx = WIFI_IF_STA;
-            esp_err_t err = esp_now_add_peer(&peer);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "Could not add ESP-NOW hub peer: %s", esp_err_to_name(err));
-                return false;
-            }
-        }
-    } else {
-        memcpy(peer_mac, s_tx_mac, sizeof(peer_mac));
     }
 
+    const bool broadcast = peer_mac[0] == 0xff && peer_mac[1] == 0xff &&
+                           peer_mac[2] == 0xff && peer_mac[3] == 0xff &&
+                           peer_mac[4] == 0xff && peer_mac[5] == 0xff;
     for (int attempt = 0; attempt < ESPNOW_L2_TX_RETRIES; attempt++) {
         xSemaphoreTake(s_send_done, 0);
         esp_err_t err = esp_now_send(peer_mac, data, length);
@@ -683,13 +764,28 @@ static bool send_fragment(const uint8_t *data, size_t length)
         }
 
         if (xSemaphoreTake(s_send_done, pdMS_TO_TICKS(ESPNOW_L2_TX_TIMEOUT_MS)) == pdTRUE) {
-            if (s_send_status == ESP_NOW_SEND_SUCCESS || s_tx_broadcast_peer) {
+            if (s_send_status == ESP_NOW_SEND_SUCCESS || broadcast) {
                 return true;
             }
         }
         vTaskDelay(pdMS_TO_TICKS(10 * (attempt + 1)));
     }
     return false;
+}
+
+static bool send_fragment(const uint8_t *data, size_t length)
+{
+    uint8_t peer_mac[ESP_NOW_ETH_ALEN];
+    if (ESPNOW_L2_IS_HUB) {
+        memcpy(peer_mac, s_tx_mac, sizeof(peer_mac));
+    } else if (ESPNOW_L2_IS_STAR_REMOTE) {
+        if (!copy_peer_mac(peer_mac)) {
+            return false;
+        }
+    } else {
+        memcpy(peer_mac, s_tx_mac, sizeof(peer_mac));
+    }
+    return send_fragment_to_peer(peer_mac, data, length);
 }
 
 static void send_hub_beacon(void)
@@ -699,7 +795,8 @@ static void send_hub_beacon(void)
     beacon[1] = 'L';
     beacon[2] = 1;
     beacon[3] = (pairing_window_is_open() ? 1U : 0U) |
-                (pairing_is_required() ? 2U : 0U);
+                (pairing_is_required() ? 2U : 0U) |
+                (data_encryption_is_required() ? 4U : 0U);
     beacon[9] = ESPNOW_L2_HUB_BEACON;
     if (!send_fragment(beacon, sizeof(beacon))) {
         ESP_LOGD(TAG, "ESP-NOW hub beacon send failed");
@@ -731,6 +828,114 @@ static void send_pair_accept(const uint8_t destination[ESP_NOW_ETH_ALEN])
     }
 }
 
+static void send_key_hello(const uint8_t destination[ESP_NOW_ETH_ALEN])
+{
+    if (s_public_key[0] == '\0') {
+        return;
+    }
+    uint8_t hello[ESPNOW_L2_HEADER_LEN + ESP_WIREGUARD_KEY_B64_SIZE - 1] = { 0 };
+    hello[0] = 'E';
+    hello[1] = 'L';
+    hello[2] = 1;
+    hello[9] = ESPNOW_L2_KEY_HELLO;
+    memcpy(hello + ESPNOW_L2_HEADER_LEN, s_public_key,
+           ESP_WIREGUARD_KEY_B64_SIZE - 1);
+    if (!send_fragment_to_peer(destination, hello, sizeof(hello))) {
+        ESP_LOGD(TAG, "ESP-NOW key hello send failed");
+    }
+}
+
+static void send_key_hellos(void)
+{
+#if ESPNOW_L2_IS_HUB
+    uint8_t remotes[ESPNOW_L2_MAX_REMOTES][ESP_NOW_ETH_ALEN];
+    size_t count;
+    portENTER_CRITICAL(&s_peer_lock);
+    count = s_allowed_remote_count;
+    memcpy(remotes, s_allowed_remotes, count * ESP_NOW_ETH_ALEN);
+    portEXIT_CRITICAL(&s_peer_lock);
+    for (size_t i = 0; i < count; i++) {
+        send_key_hello(remotes[i]);
+    }
+#else
+    uint8_t peer[ESP_NOW_ETH_ALEN];
+    if (copy_peer_mac(peer)) {
+        send_key_hello(peer);
+    }
+#endif
+}
+
+static bool send_encrypted_frame_to_peer(const uint8_t destination[ESP_NOW_ETH_ALEN],
+                                         const espnow_l2_packet_t *packet,
+                                         uint8_t encoded[ESP_NOW_MAX_DATA_LEN_V2])
+{
+    const uint16_t sequence = s_tx_sequence++;
+    const uint8_t fragments =
+        (uint8_t)((packet->length + ESPNOW_L2_ENCRYPTED_CHUNK_LEN - 1) /
+                  ESPNOW_L2_ENCRYPTED_CHUNK_LEN);
+    for (uint8_t fragment = 0; fragment < fragments; fragment++) {
+        const uint16_t offset = fragment * ESPNOW_L2_ENCRYPTED_CHUNK_LEN;
+        const uint16_t remaining = packet->length - offset;
+        const uint16_t chunk = remaining > ESPNOW_L2_ENCRYPTED_CHUNK_LEN
+                                   ? ESPNOW_L2_ENCRYPTED_CHUNK_LEN
+                                   : remaining;
+        uint8_t key[32];
+        uint64_t nonce;
+        if (!copy_security_tx_key(destination, key, &nonce)) {
+            ESP_LOGD(TAG, "No encrypted ESP-NOW session for peer");
+            return false;
+        }
+
+        encoded[0] = 'E';
+        encoded[1] = 'L';
+        encoded[2] = 1;
+        write_be16(encoded + 3, sequence);
+        write_be16(encoded + 5, packet->length);
+        encoded[7] = fragment;
+        encoded[8] = fragments;
+        encoded[9] = ESPNOW_L2_ENCRYPTED_FRAME;
+        write_le64(encoded + ESPNOW_L2_HEADER_LEN, nonce);
+        esp_err_t err = esp_wireguard_link_encrypt(
+            key, nonce, encoded, ESPNOW_L2_ENCRYPTED_HEADER_LEN,
+            packet->buffer + offset, chunk,
+            encoded + ESPNOW_L2_ENCRYPTED_HEADER_LEN);
+        memset(key, 0, sizeof(key));
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Could not encrypt ESP-NOW Ethernet frame: %s",
+                     esp_err_to_name(err));
+            return false;
+        }
+        if (!send_fragment_to_peer(destination, encoded,
+                                   ESPNOW_L2_ENCRYPTED_HEADER_LEN + chunk + 16)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool send_encrypted_frame(const espnow_l2_packet_t *packet,
+                                 uint8_t encoded[ESP_NOW_MAX_DATA_LEN_V2])
+{
+    uint8_t destinations[ESPNOW_L2_MAX_REMOTES][ESP_NOW_ETH_ALEN];
+    size_t count = 0;
+    portENTER_CRITICAL(&s_security_lock);
+    for (size_t i = 0; i < ESPNOW_L2_MAX_REMOTES; i++) {
+        const espnow_l2_security_peer_t *peer = &s_security_peers[i];
+        if (peer->active && peer->keys_ready) {
+            memcpy(destinations[count++], peer->mac, ESP_NOW_ETH_ALEN);
+        }
+    }
+    portEXIT_CRITICAL(&s_security_lock);
+
+    bool sent = false;
+    for (size_t i = 0; i < count; i++) {
+        if (send_encrypted_frame_to_peer(destinations[i], packet, encoded)) {
+            sent = true;
+        }
+    }
+    return sent;
+}
+
 static void ethernet_to_espnow_task(void *arg)
 {
     (void)arg;
@@ -750,6 +955,10 @@ static void ethernet_to_espnow_task(void *arg)
                 next_beacon = xTaskGetTickCount() +
                               pdMS_TO_TICKS(ESPNOW_L2_BEACON_INTERVAL_MS);
             }
+        }
+        if ((int32_t)(now - s_next_key_hello) >= 0) {
+            send_key_hellos();
+            s_next_key_hello = xTaskGetTickCount() + pdMS_TO_TICKS(1000);
         }
 #if ESPNOW_L2_IS_STAR_REMOTE
         if (!remote_is_paired() &&
@@ -785,6 +994,14 @@ static void ethernet_to_espnow_task(void *arg)
                 continue;
             }
 #endif
+        }
+
+        if (data_encryption_is_required()) {
+            if (!send_encrypted_frame(&packet, encoded)) {
+                ESP_LOGW(TAG, "Encrypted ESP-NOW frame has no ready peer or send failed");
+            }
+            free(packet.buffer);
+            continue;
         }
 
         const uint16_t sequence = s_tx_sequence++;
@@ -843,6 +1060,7 @@ static espnow_l2_rx_context_t *find_rx_context(const uint8_t source[ESP_NOW_ETH_
                                                uint16_t frame_length,
                                                uint8_t fragment_count,
                                                uint8_t fragment,
+                                               bool encrypted,
                                                TickType_t now)
 {
     espnow_l2_rx_context_t *available = NULL;
@@ -863,7 +1081,8 @@ static espnow_l2_rx_context_t *find_rx_context(const uint8_t source[ESP_NOW_ETH_
             continue;
         }
         if (context->frame_length == frame_length &&
-            context->fragment_count == fragment_count) {
+            context->fragment_count == fragment_count &&
+            context->encrypted == encrypted) {
             return context;
         }
         if (fragment != 0) {
@@ -882,6 +1101,7 @@ static espnow_l2_rx_context_t *find_rx_context(const uint8_t source[ESP_NOW_ETH_
     available->sequence = sequence;
     available->frame_length = frame_length;
     available->fragment_count = fragment_count;
+    available->encrypted = encrypted;
     return available;
 }
 
@@ -891,8 +1111,7 @@ static bool accept_data_source(const uint8_t source[ESP_NOW_ETH_ALEN])
     if (pairing_is_required()) {
         return remote_is_authorized(source);
     }
-    authorize_remote(source);
-    return true;
+    return authorize_remote(source);
 #elif ESPNOW_L2_IS_STAR_REMOTE
     uint8_t peer[ESP_NOW_ETH_ALEN];
     bool known = copy_peer_mac(peer);
@@ -909,6 +1128,141 @@ static bool accept_data_source(const uint8_t source[ESP_NOW_ETH_ALEN])
 #else
     return s_broadcast_peer || memcmp(source, s_peer_mac, ESP_NOW_ETH_ALEN) == 0;
 #endif
+}
+
+static espnow_l2_security_peer_t *security_peer_locked(
+    const uint8_t mac[ESP_NOW_ETH_ALEN],
+    bool create)
+{
+    espnow_l2_security_peer_t *available = NULL;
+    for (size_t i = 0; i < ESPNOW_L2_MAX_REMOTES; i++) {
+        espnow_l2_security_peer_t *peer = &s_security_peers[i];
+        if (peer->active && memcmp(peer->mac, mac, ESP_NOW_ETH_ALEN) == 0) {
+            return peer;
+        }
+        if (!peer->active && available == NULL) {
+            available = peer;
+        }
+    }
+    if (create && available != NULL) {
+        memset(available, 0, sizeof(*available));
+        available->active = true;
+        memcpy(available->mac, mac, ESP_NOW_ETH_ALEN);
+        return available;
+    }
+    return NULL;
+}
+
+static bool remember_security_peer(const uint8_t mac[ESP_NOW_ETH_ALEN],
+                                   const char *public_key)
+{
+    if (!accept_data_source(mac) || public_key == NULL ||
+        strlen(public_key) != ESP_WIREGUARD_KEY_B64_SIZE - 1) {
+        return false;
+    }
+
+    if (!esp_now_is_peer_exist(mac)) {
+        esp_now_peer_info_t peer = { 0 };
+        memcpy(peer.peer_addr, mac, ESP_NOW_ETH_ALEN);
+        peer.channel = CONFIG_ESPNOW_L2_CHANNEL;
+        peer.ifidx = WIFI_IF_STA;
+        esp_err_t err = esp_now_add_peer(&peer);
+        if (err != ESP_OK && err != ESP_ERR_ESPNOW_EXIST) {
+            ESP_LOGW(TAG, "Could not add ESP-NOW data peer: %s", esp_err_to_name(err));
+            return false;
+        }
+    }
+
+    portENTER_CRITICAL(&s_security_lock);
+    espnow_l2_security_peer_t *existing = security_peer_locked(mac, false);
+    const bool unchanged = existing != NULL && existing->keys_ready &&
+                           strcmp(existing->public_key, public_key) == 0;
+    portEXIT_CRITICAL(&s_security_lock);
+    if (unchanged) {
+        return true;
+    }
+
+    uint8_t tx_key[32];
+    uint8_t rx_key[32];
+    esp_err_t err = esp_wireguard_derive_link_keys(s_private_key, public_key,
+                                                   s_local_mac, mac,
+                                                   tx_key, rx_key);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Could not derive ESP-NOW data keys: %s", esp_err_to_name(err));
+        return false;
+    }
+
+    portENTER_CRITICAL(&s_security_lock);
+    espnow_l2_security_peer_t *peer = security_peer_locked(mac, true);
+    if (peer != NULL) {
+        memcpy(peer->public_key, public_key, ESP_WIREGUARD_KEY_B64_SIZE);
+        memcpy(peer->tx_key, tx_key, sizeof(peer->tx_key));
+        memcpy(peer->rx_key, rx_key, sizeof(peer->rx_key));
+        peer->tx_counter = 0;
+        peer->rx_highest = 0;
+        peer->rx_bitmap = 0;
+        peer->keys_ready = true;
+    }
+    portEXIT_CRITICAL(&s_security_lock);
+    memset(tx_key, 0, sizeof(tx_key));
+    memset(rx_key, 0, sizeof(rx_key));
+    return peer != NULL;
+}
+
+static bool copy_security_tx_key(const uint8_t mac[ESP_NOW_ETH_ALEN],
+                                 uint8_t key[32],
+                                 uint64_t *nonce)
+{
+    bool ready = false;
+    portENTER_CRITICAL(&s_security_lock);
+    espnow_l2_security_peer_t *peer = security_peer_locked(mac, false);
+    if (peer != NULL && peer->keys_ready && peer->tx_counter != UINT64_MAX) {
+        memcpy(key, peer->tx_key, sizeof(peer->tx_key));
+        *nonce = peer->tx_counter++;
+        ready = true;
+    }
+    portEXIT_CRITICAL(&s_security_lock);
+    return ready;
+}
+
+static bool copy_security_rx_key(const uint8_t mac[ESP_NOW_ETH_ALEN], uint8_t key[32])
+{
+    bool ready = false;
+    portENTER_CRITICAL(&s_security_lock);
+    espnow_l2_security_peer_t *peer = security_peer_locked(mac, false);
+    if (peer != NULL && peer->keys_ready) {
+        memcpy(key, peer->rx_key, sizeof(peer->rx_key));
+        ready = true;
+    }
+    portEXIT_CRITICAL(&s_security_lock);
+    return ready;
+}
+
+static bool accept_security_nonce(const uint8_t mac[ESP_NOW_ETH_ALEN], uint64_t nonce)
+{
+    bool accepted = false;
+    portENTER_CRITICAL(&s_security_lock);
+    espnow_l2_security_peer_t *peer = security_peer_locked(mac, false);
+    if (peer != NULL && peer->keys_ready) {
+        if (peer->rx_bitmap == 0) {
+            peer->rx_highest = nonce;
+            peer->rx_bitmap = 1;
+            accepted = true;
+        } else if (nonce > peer->rx_highest) {
+            const uint64_t shift = nonce - peer->rx_highest;
+            peer->rx_bitmap = shift >= 64 ? 1 : (peer->rx_bitmap << shift) | 1;
+            peer->rx_highest = nonce;
+            accepted = true;
+        } else {
+            const uint64_t delta = peer->rx_highest - nonce;
+            if (delta < 64 && (peer->rx_bitmap & (1ULL << delta)) == 0) {
+                peer->rx_bitmap |= 1ULL << delta;
+                accepted = true;
+            }
+        }
+    }
+    portEXIT_CRITICAL(&s_security_lock);
+    return accepted;
 }
 
 static void receive_callback(const esp_now_recv_info_t *info,
@@ -937,11 +1291,23 @@ static void receive_callback(const esp_now_recv_info_t *info,
                 portENTER_CRITICAL(&s_peer_lock);
                 s_hub_pairing_open = (data[3] & 1U) != 0;
                 s_pairing_required = (data[3] & 2U) != 0;
+                s_data_encryption_required = (data[3] & 4U) != 0;
                 s_hub_pairing_last_seen = xTaskGetTickCount();
                 portEXIT_CRITICAL(&s_peer_lock);
             }
         }
 #endif
+        return;
+    }
+    if (data[9] == ESPNOW_L2_KEY_HELLO) {
+        if (data_length == ESPNOW_L2_HEADER_LEN + ESP_WIREGUARD_KEY_B64_SIZE - 1) {
+            char peer_public_key[ESP_WIREGUARD_KEY_B64_SIZE];
+            memcpy(peer_public_key, data + ESPNOW_L2_HEADER_LEN,
+                   ESP_WIREGUARD_KEY_B64_SIZE - 1);
+            peer_public_key[ESP_WIREGUARD_KEY_B64_SIZE - 1] = '\0';
+            remember_security_peer(info->src_addr, peer_public_key);
+            memset(peer_public_key, 0, sizeof(peer_public_key));
+        }
         return;
     }
     if (data[9] == ESPNOW_L2_PAIR_REQUEST) {
@@ -966,7 +1332,11 @@ static void receive_callback(const esp_now_recv_info_t *info,
 #endif
         return;
     }
-    if (data[9] != ESPNOW_L2_FRAME) {
+    const bool encrypted = data[9] == ESPNOW_L2_ENCRYPTED_FRAME;
+    if (data[9] != ESPNOW_L2_FRAME && !encrypted) {
+        return;
+    }
+    if (!encrypted && data_encryption_is_required()) {
         return;
     }
 
@@ -974,44 +1344,73 @@ static void receive_callback(const esp_now_recv_info_t *info,
     const uint16_t frame_length = read_be16(data + 5);
     const uint8_t fragment = data[7];
     const uint8_t fragment_count = data[8];
+    const uint16_t chunk_size =
+        encrypted ? ESPNOW_L2_ENCRYPTED_CHUNK_LEN : ESPNOW_L2_CHUNK_LEN;
+    const uint16_t header_length =
+        encrypted ? ESPNOW_L2_ENCRYPTED_HEADER_LEN : ESPNOW_L2_HEADER_LEN;
     if (frame_length < 14 || frame_length > ESPNOW_L2_MAX_FRAME_LEN ||
         fragment_count == 0 ||
-        fragment_count != (frame_length + ESPNOW_L2_CHUNK_LEN - 1) / ESPNOW_L2_CHUNK_LEN ||
+        fragment_count != (frame_length + chunk_size - 1) / chunk_size ||
         fragment >= fragment_count) {
         return;
     }
 
-    const uint16_t offset = fragment * ESPNOW_L2_CHUNK_LEN;
+    const uint16_t offset = fragment * chunk_size;
     const uint16_t expected_length =
-        frame_length - offset > ESPNOW_L2_CHUNK_LEN
-            ? ESPNOW_L2_CHUNK_LEN
+        frame_length - offset > chunk_size
+            ? chunk_size
             : frame_length - offset;
-    if (data_length != ESPNOW_L2_HEADER_LEN + expected_length) {
+    const uint16_t expected_packet_length =
+        header_length + expected_length + (encrypted ? 16 : 0);
+    if (data_length != expected_packet_length) {
         return;
     }
     if (!accept_data_source(info->src_addr)) {
         return;
     }
 
+    uint8_t decrypted[ESPNOW_L2_ENCRYPTED_CHUNK_LEN];
+    const uint8_t *fragment_data = data + ESPNOW_L2_HEADER_LEN;
+    if (encrypted) {
+        uint8_t rx_key[32];
+        const uint64_t nonce = read_le64(data + ESPNOW_L2_HEADER_LEN);
+        if (!copy_security_rx_key(info->src_addr, rx_key)) {
+            memset(decrypted, 0, sizeof(decrypted));
+            return;
+        }
+        esp_err_t decrypt_err = esp_wireguard_link_decrypt(
+            rx_key, nonce, data, header_length,
+            data + header_length, expected_length + 16, decrypted);
+        memset(rx_key, 0, sizeof(rx_key));
+        if (decrypt_err != ESP_OK || !accept_security_nonce(info->src_addr, nonce)) {
+            memset(decrypted, 0, sizeof(decrypted));
+            return;
+        }
+        fragment_data = decrypted;
+    }
+
     const TickType_t now = xTaskGetTickCount();
     espnow_l2_rx_context_t *context =
         find_rx_context(info->src_addr, sequence, frame_length,
-                        fragment_count, fragment, now);
+                        fragment_count, fragment, encrypted, now);
     if (context == NULL) {
+        memset(decrypted, 0, sizeof(decrypted));
         return;
     }
 
     const uint8_t fragment_bit = (uint8_t)(1U << fragment);
     if (context->fragments_received & fragment_bit) {
-        if (memcmp(context->buffer + offset, data + ESPNOW_L2_HEADER_LEN,
+        if (memcmp(context->buffer + offset, fragment_data,
                    expected_length) != 0) {
             context->active = false;
         } else {
             context->last_fragment = now;
         }
+        memset(decrypted, 0, sizeof(decrypted));
         return;
     }
-    memcpy(context->buffer + offset, data + ESPNOW_L2_HEADER_LEN, expected_length);
+    memcpy(context->buffer + offset, fragment_data, expected_length);
+    memset(decrypted, 0, sizeof(decrypted));
     context->fragments_received |= fragment_bit;
     context->last_fragment = now;
 
@@ -1119,6 +1518,19 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
     }
     err = esp_wifi_get_mac(WIFI_IF_STA, s_local_mac);
     if (err != ESP_OK) {
+        return err;
+    }
+    err = esp_wireguard_generate_private_key(s_private_key, sizeof(s_private_key));
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not create ephemeral ESP-NOW data key: %s",
+                 esp_err_to_name(err));
+        return err;
+    }
+    err = esp_wireguard_public_key(s_private_key, s_public_key, sizeof(s_public_key));
+    if (err != ESP_OK) {
+        memset(s_private_key, 0, sizeof(s_private_key));
+        ESP_LOGE(TAG, "Could not derive ephemeral ESP-NOW public key: %s",
+                 esp_err_to_name(err));
         return err;
     }
     err = esp_now_init();
