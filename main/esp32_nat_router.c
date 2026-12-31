@@ -183,6 +183,71 @@ esp_eth_handle_t eth_handle = NULL;
 
 static const char *TAG = "ESP32 Ethernet Router";
 
+#if CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI
+static bool espnow_hub_web_started;
+
+static esp_err_t espnow_hub_eth_input(esp_eth_handle_t handle,
+                                      uint8_t *buffer,
+                                      uint32_t length,
+                                      void *priv)
+{
+    if (buffer == NULL || priv == NULL) {
+        free(buffer);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (length >= 14 && length <= 1518) {
+        uint8_t *tunnel_buffer = malloc(length);
+        if (tunnel_buffer != NULL) {
+            memcpy(tunnel_buffer, buffer, length);
+            esp_err_t tunnel_err =
+                eth_espnow_l2_tunnel_eth_input(handle, tunnel_buffer, length, NULL);
+            if (tunnel_err != ESP_OK) {
+                ESP_LOGD(TAG, "Ethernet frame not queued for ESP-NOW: %s",
+                         esp_err_to_name(tunnel_err));
+            }
+        } else {
+            ESP_LOGW(TAG, "No memory to duplicate Ethernet frame for ESP-NOW");
+        }
+    }
+    return esp_netif_receive((esp_netif_t *)priv, buffer, length, NULL);
+}
+
+static void espnow_hub_ip_event_handler(void *arg,
+                                        esp_event_base_t event_base,
+                                        int32_t event_id,
+                                        void *event_data)
+{
+    (void)arg;
+    if (event_base != IP_EVENT || event_id != IP_EVENT_ETH_GOT_IP ||
+        event_data == NULL) {
+        return;
+    }
+
+    const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)event_data;
+    my_ap_ip = event->ip_info.ip.addr;
+    ESP_LOGI(TAG, "ESP-NOW hub management UI at http://" IPSTR,
+             IP2STR(&event->ip_info.ip));
+    if (espnow_hub_web_started) {
+        return;
+    }
+
+    char *web_disabled = NULL;
+    get_config_param_str("web_disabled", &web_disabled);
+    if (web_disabled == NULL) {
+        web_disabled = param_set_default("0");
+    }
+    int web_port = 80;
+    get_config_param_int("web_port", &web_port);
+    if (strcmp(web_disabled, "0") == 0) {
+        espnow_hub_web_started = start_webserver((uint16_t)web_port) != NULL;
+    } else {
+        ESP_LOGI(TAG, "ESP-NOW hub web UI disabled by configuration");
+    }
+    free(web_disabled);
+}
+#endif
+
 /* Console command history can be stored to and loaded from a file.
  * The easiest way to do this is to use FATFS filesystem on top of
  * wear_levelling library.
@@ -703,7 +768,11 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
 #if CONFIG_STA_ETH_L2_GATEWAY
     config.stack_input = eth_sta_l2_gateway_eth_input;
 #elif CONFIG_ESPNOW_L2_TUNNEL
+#if CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI
+    config.stack_input = espnow_hub_eth_input;
+#else
     config.stack_input = eth_espnow_l2_tunnel_eth_input;
+#endif
 #endif
     ESP_ERROR_CHECK(esp_eth_driver_install(&config, &eth_handle));
 
@@ -722,6 +791,18 @@ void router_init(const uint8_t* mac, const char* ssid, const char* ent_username,
 #if CONFIG_LAYER2_MODE
 #if CONFIG_STA_ETH_L2_GATEWAY
     ESP_ERROR_CHECK(eth_sta_l2_gateway_init(eth_handle));
+#elif CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI
+    esp_netif_config_t hub_netif_config = ESP_NETIF_DEFAULT_ETH();
+    ethNetif = esp_netif_new(&hub_netif_config);
+    if (ethNetif == NULL) {
+        ESP_LOGE(TAG, "Failed to create ESP-NOW hub management netif");
+        abort();
+    }
+    ESP_ERROR_CHECK(esp_netif_attach(ethNetif, esp_eth_new_netif_glue(eth_handle)));
+    ESP_ERROR_CHECK(esp_eth_update_input_path(eth_handle, espnow_hub_eth_input, ethNetif));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP,
+                                               &espnow_hub_ip_event_handler, NULL));
+    ESP_LOGI(TAG, "ESP-NOW hub management interface will use Ethernet DHCP");
 #endif
     ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID,
                                                &eth_downlink_event_handler, NULL));

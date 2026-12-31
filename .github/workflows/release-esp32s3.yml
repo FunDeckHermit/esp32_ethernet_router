@@ -109,6 +109,22 @@ jobs:
             (cd release && sha256sum esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin \
               > esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin.sha256)
 
+            cat > release/manifest.txt <<'EOF'
+            ESP32-S3 + W5500 full-flash images (write each image at address 0x0):
+            esp32-ethernet-l2-gateway-esp32s3.bin: Wi-Fi STA to Ethernet Layer 2 gateway
+            esp32-ethernet-espnow-v2-l2-esp32s3.bin: ESP-NOW v2 point-to-point Layer 2 tunnel
+            esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin: ESP-NOW v2 multi-remote hub
+            esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin: ESP-NOW v2 multi-remote node
+
+            Verify an image with its matching .sha256 file, then flash with:
+            python -m esptool --chip esp32s3 -p PORT write_flash 0x0 IMAGE.bin
+            EOF
+            test "$(find release -maxdepth 1 -type f -name '*.bin' | wc -l)" -eq 4
+            for checksum in release/*.bin.sha256; do
+              (cd release && sha256sum -c "$(basename "$checksum")")
+            done
+            test -s release/manifest.txt
+
       - name: Upload firmware build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -122,14 +138,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          gh release upload "$RELEASE_TAG" \
-            release/esp32-ethernet-l2-gateway-esp32s3.bin \
-            release/esp32-ethernet-l2-gateway-esp32s3.bin.sha256 \
-            release/esp32-ethernet-espnow-v2-l2-esp32s3.bin \
-            release/esp32-ethernet-espnow-v2-l2-esp32s3.bin.sha256 \
-            release/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin \
-            release/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin.sha256 \
-            release/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin \
-            release/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin.sha256 \
-            --clobber \
-            --repo "$GITHUB_REPOSITORY"
+          gh release upload "$RELEASE_TAG" release/* --clobber --repo "$GITHUB_REPOSITORY"

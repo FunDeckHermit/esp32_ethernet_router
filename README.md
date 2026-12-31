@@ -41,6 +41,21 @@ Use the **ESP-NOW hub** image on exactly one device and the **ESP-NOW remote** i
 
 The older point-to-point ESP-NOW image remains available for a two-device link. None of the tunnel modes configure ESP-NOW encryption; broadcast discovery and unicast MAC filtering are not authentication. Do not use the tunnel on an untrusted or sensitive network.
 
+### Hub remote access policy
+
+The hub supports **open** onboarding or **button pairing**. The hub web UI runs
+on the hub's Ethernet DHCP address on the central LAN; open `http://<hub-ip>/espnow`
+to choose the policy. Open mode accepts any remote. In button-pairing mode,
+press the configured button on both the hub and new remote within the 60-second
+pairing window. The hub remembers paired remote MAC addresses in NVS, so they
+can reconnect without pairing again. This is an access filter, not cryptographic
+authentication.
+
+The ESP32-S3 release profiles default to pairing button GPIO 0 and status LED
+GPIO 47. Check these pins against your board and configure them in menuconfig
+when necessary. The LED blinks while pairing is available and indicates the
+joined/pairing state otherwise.
+
 ### Prebuilt ESP32-S3 firmware
 
 The release pipeline builds the ESP32-S3 + W5500 images with ESP-IDF `v6.2-beta1` (the latest published 6.2 prerelease; the latest stable is 6.1.1) whenever a GitHub release is published. Download the [STA-to-Ethernet gateway image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-l2-gateway-esp32s3.bin), the [ESP-NOW hub image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-hub-esp32s3.bin), the [ESP-NOW remote image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-remote-esp32s3.bin), or the [legacy point-to-point image](https://github.com/FunDeckHermit/esp32_ethernet_router/releases/latest/download/esp32-ethernet-espnow-v2-l2-esp32s3.bin), along with its `.sha256` file. A manual workflow run also builds all images as an artifact for pre-release testing. Each image includes the bootloader, partition table, OTA data, and application:
@@ -50,7 +65,7 @@ sha256sum -c esp32-ethernet-l2-gateway-esp32s3.bin.sha256
 python -m esptool --chip esp32s3 -p <PORT> -b 460800 write_flash 0x0 esp32-ethernet-l2-gateway-esp32s3.bin
 ```
 
-Both full flash images overwrite NVS. After flashing the STA gateway image, connect to the serial console, run `set_sta <ssid> <password>`, then restart.
+All four full-flash images overwrite NVS. After flashing the STA gateway image, connect to the serial console, run `set_sta <ssid> <password>`, then restart.
 
 For ESP-NOW star mode, flash the hub image to one device and the remote image to each other device; no Wi-Fi AP credentials are needed. Verify the downloaded images with their matching `.sha256` files. The legacy point-to-point image is also available for two-device links.
 
@@ -835,7 +850,8 @@ Changes are applied after `restart`; see [WireGuard VPN](#wireguard-vpn) for det
 
 ## Building
 
-Requires ESP-IDF v5.x. Source the ESP-IDF environment, then build for your target hardware.
+The release profiles target ESP-IDF `v6.2-beta1`. Source the matching ESP-IDF
+environment, then build for your target hardware.
 
 ### WT32-ETH01 (ESP32 + LAN8720)
 

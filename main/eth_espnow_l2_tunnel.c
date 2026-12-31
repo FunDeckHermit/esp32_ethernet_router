@@ -12,10 +12,12 @@
 #include "esp_eth.h"
 #include "esp_now.h"
 #include "esp_wifi.h"
+#include "driver/gpio.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs.h"
 
 #include "eth_espnow_l2_tunnel.h"
 
@@ -25,8 +27,24 @@
 #ifndef CONFIG_ESPNOW_L2_PEER_MAC
 #define CONFIG_ESPNOW_L2_PEER_MAC "ff:ff:ff:ff:ff:ff"
 #endif
+#ifndef CONFIG_ESPNOW_L2_PAIRING_REQUIRED
+#define CONFIG_ESPNOW_L2_PAIRING_REQUIRED 0
+#endif
+#ifndef CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO
+#define CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO -1
+#endif
+#ifndef CONFIG_ESPNOW_L2_PAIR_LED_GPIO
+#define CONFIG_ESPNOW_L2_PAIR_LED_GPIO -1
+#endif
+#ifndef CONFIG_ESPNOW_L2_PAIR_LED_ACTIVE_LOW
+#define CONFIG_ESPNOW_L2_PAIR_LED_ACTIVE_LOW 0
+#endif
+#ifndef CONFIG_ESPNOW_L2_HUB_WEB_UI
+#define CONFIG_ESPNOW_L2_HUB_WEB_UI 0
+#endif
 
 #define ESPNOW_L2_QUEUE_LENGTH 12
+#define ESPNOW_L2_CONTROL_QUEUE_LENGTH 4
 #define ESPNOW_L2_HEADER_LEN 10
 #define ESPNOW_L2_CHUNK_LEN (ESP_NOW_MAX_DATA_LEN_V2 - ESPNOW_L2_HEADER_LEN)
 #define ESPNOW_L2_MAX_FRAME_LEN 1518
@@ -35,8 +53,19 @@
 #define ESPNOW_L2_REASSEMBLY_TIMEOUT_MS 250
 #define ESPNOW_L2_BEACON_INTERVAL_MS 500
 #define ESPNOW_L2_RX_CONTEXT_COUNT 8
+#define ESPNOW_L2_PAIR_WINDOW_MS 60000
+#define ESPNOW_L2_PAIR_BEACON_TIMEOUT_MS 1500
+#define ESPNOW_L2_PAIR_REQUEST_INTERVAL_MS 500
+#define ESPNOW_L2_MAX_REMOTES 16
 #define ESPNOW_L2_FRAME 0
 #define ESPNOW_L2_HUB_BEACON 1
+#define ESPNOW_L2_PAIR_REQUEST 2
+#define ESPNOW_L2_PAIR_ACCEPT 3
+#define ESPNOW_L2_NVS_NAMESPACE "espnow_l2"
+#define ESPNOW_L2_NVS_PAIR_REQUIRED "require_pair"
+#define ESPNOW_L2_NVS_REMOTE_LIST "remote_macs"
+#define ESPNOW_L2_NVS_REMOTE_PAIRED "remote_paired"
+#define ESPNOW_L2_NVS_HUB_MAC "hub_mac"
 
 static const char *TAG = "espnow_l2";
 
@@ -56,9 +85,14 @@ typedef struct {
     uint8_t buffer[ESPNOW_L2_MAX_FRAME_LEN];
 } espnow_l2_rx_context_t;
 
+typedef struct {
+    uint8_t destination[ESP_NOW_ETH_ALEN];
+} espnow_l2_control_t;
+
 static esp_eth_handle_t s_eth_handle;
 static QueueHandle_t s_tx_queue;
 static QueueHandle_t s_rx_queue;
+static QueueHandle_t s_control_queue;
 static SemaphoreHandle_t s_send_done;
 static TaskHandle_t s_tx_task;
 static TaskHandle_t s_rx_task;
@@ -73,6 +107,21 @@ static bool s_broadcast_peer;
 static bool s_tx_broadcast_peer;
 static bool s_peer_known;
 static portMUX_TYPE s_peer_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_allowed_remotes[ESPNOW_L2_MAX_REMOTES][ESP_NOW_ETH_ALEN];
+static size_t s_allowed_remote_count;
+static bool s_pairing_dirty;
+static bool s_remote_paired;
+static bool s_remote_pairing_dirty;
+static bool s_pairing_required = CONFIG_ESPNOW_L2_PAIRING_REQUIRED != 0;
+static volatile bool s_pairing_window_open;
+static volatile bool s_hub_pairing_open;
+static TickType_t s_pairing_window_expiry;
+static TickType_t s_hub_pairing_last_seen;
+static TickType_t s_pairing_retry_at;
+static TickType_t s_next_policy_check;
+static int s_pair_button_previous_level = 1;
+static TickType_t s_pair_led_last_toggle;
+static bool s_pair_led_state;
 
 #if CONFIG_ESPNOW_L2_HUB
 #define ESPNOW_L2_IS_HUB 1
@@ -178,6 +227,419 @@ static bool learn_star_hub(const uint8_t mac[ESP_NOW_ETH_ALEN])
 #endif
 }
 
+static bool pairing_window_is_open(void)
+{
+    bool open;
+    portENTER_CRITICAL(&s_peer_lock);
+    open = s_pairing_window_open;
+    portEXIT_CRITICAL(&s_peer_lock);
+    return open;
+}
+
+static bool remote_is_paired(void)
+{
+    bool paired;
+    portENTER_CRITICAL(&s_peer_lock);
+    paired = s_remote_paired;
+    portEXIT_CRITICAL(&s_peer_lock);
+    return paired;
+}
+
+static bool pairing_is_required(void)
+{
+    bool required;
+    portENTER_CRITICAL(&s_peer_lock);
+    required = s_pairing_required;
+    portEXIT_CRITICAL(&s_peer_lock);
+    return required;
+}
+
+static bool hub_pairing_is_open(void)
+{
+    bool open;
+    const TickType_t now = xTaskGetTickCount();
+    portENTER_CRITICAL(&s_peer_lock);
+    open = s_hub_pairing_open &&
+           now - s_hub_pairing_last_seen <=
+               pdMS_TO_TICKS(ESPNOW_L2_PAIR_BEACON_TIMEOUT_MS);
+    portEXIT_CRITICAL(&s_peer_lock);
+    return open;
+}
+
+static bool remote_is_authorized(const uint8_t mac[ESP_NOW_ETH_ALEN])
+{
+#if ESPNOW_L2_IS_HUB
+    bool authorized = false;
+    portENTER_CRITICAL(&s_peer_lock);
+    for (size_t i = 0; i < s_allowed_remote_count; i++) {
+        if (memcmp(s_allowed_remotes[i], mac, ESP_NOW_ETH_ALEN) == 0) {
+            authorized = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_peer_lock);
+    return authorized;
+#else
+    (void)mac;
+    return true;
+#endif
+}
+
+static bool mark_remote_paired(const uint8_t hub_mac[ESP_NOW_ETH_ALEN])
+{
+#if ESPNOW_L2_IS_STAR_REMOTE
+    uint8_t configured_hub[ESP_NOW_ETH_ALEN];
+    if (!copy_peer_mac(configured_hub) ||
+        memcmp(configured_hub, hub_mac, ESP_NOW_ETH_ALEN) != 0) {
+        return false;
+    }
+
+    portENTER_CRITICAL(&s_peer_lock);
+    s_remote_paired = true;
+    s_remote_pairing_dirty = true;
+    portEXIT_CRITICAL(&s_peer_lock);
+    ESP_LOGI(TAG, "Pairing accepted by hub");
+    return true;
+#else
+    (void)hub_mac;
+    return false;
+#endif
+}
+
+static bool authorize_remote(const uint8_t mac[ESP_NOW_ETH_ALEN])
+{
+#if ESPNOW_L2_IS_HUB
+    bool added = false;
+    portENTER_CRITICAL(&s_peer_lock);
+    for (size_t i = 0; i < s_allowed_remote_count; i++) {
+        if (memcmp(s_allowed_remotes[i], mac, ESP_NOW_ETH_ALEN) == 0) {
+            portEXIT_CRITICAL(&s_peer_lock);
+            return true;
+        }
+    }
+    if ((!s_pairing_required || s_pairing_window_open) &&
+        s_allowed_remote_count < ESPNOW_L2_MAX_REMOTES) {
+        memcpy(s_allowed_remotes[s_allowed_remote_count], mac, ESP_NOW_ETH_ALEN);
+        s_allowed_remote_count++;
+        s_pairing_dirty = true;
+        added = true;
+    }
+    portEXIT_CRITICAL(&s_peer_lock);
+
+    if (!added) {
+        ESP_LOGW(TAG, "Pairing list full; rejecting remote %02x:%02x:%02x:%02x:%02x:%02x",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    } else {
+        ESP_LOGI(TAG, "Paired remote %02x:%02x:%02x:%02x:%02x:%02x",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+    return added;
+#else
+    (void)mac;
+    return false;
+#endif
+}
+
+static esp_err_t load_pairing_state(void)
+{
+#if ESPNOW_L2_IS_HUB
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(ESPNOW_L2_NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    uint8_t require_pairing = s_pairing_required ? 1 : 0;
+    err = nvs_get_u8(nvs, ESPNOW_L2_NVS_PAIR_REQUIRED, &require_pairing);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    } else if (err == ESP_OK && require_pairing <= 1) {
+        s_pairing_required = require_pairing != 0;
+    } else if (err == ESP_OK) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
+    if (err == ESP_OK) {
+        size_t length = sizeof(s_allowed_remotes);
+        err = nvs_get_blob(nvs, ESPNOW_L2_NVS_REMOTE_LIST, s_allowed_remotes, &length);
+        if (err == ESP_ERR_NVS_NOT_FOUND) {
+            err = ESP_OK;
+        } else if (err == ESP_OK) {
+            if (length > sizeof(s_allowed_remotes) || length % ESP_NOW_ETH_ALEN != 0) {
+                err = ESP_ERR_INVALID_SIZE;
+            } else {
+                s_allowed_remote_count = length / ESP_NOW_ETH_ALEN;
+            }
+        }
+    }
+    nvs_close(nvs);
+    return err;
+#elif ESPNOW_L2_IS_STAR_REMOTE
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(ESPNOW_L2_NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    uint8_t paired = 0;
+    err = nvs_get_u8(nvs, ESPNOW_L2_NVS_REMOTE_PAIRED, &paired);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    } else if (err == ESP_OK && paired != 0) {
+        uint8_t hub_mac[ESP_NOW_ETH_ALEN];
+        size_t length = sizeof(hub_mac);
+        err = nvs_get_blob(nvs, ESPNOW_L2_NVS_HUB_MAC, hub_mac, &length);
+        if (err == ESP_OK && length != sizeof(hub_mac)) {
+            err = ESP_ERR_INVALID_SIZE;
+        }
+        if (err == ESP_OK &&
+            (!s_broadcast_peer && memcmp(s_peer_mac, hub_mac, sizeof(hub_mac)) != 0)) {
+            err = ESP_ERR_INVALID_STATE;
+        }
+        if (err == ESP_OK) {
+            memcpy(s_peer_mac, hub_mac, sizeof(hub_mac));
+            s_peer_known = true;
+            s_remote_paired = true;
+        }
+    }
+    nvs_close(nvs);
+    return err;
+#else
+    return ESP_OK;
+#endif
+}
+
+static void persist_pairing_state(void)
+{
+#if ESPNOW_L2_IS_HUB || ESPNOW_L2_IS_STAR_REMOTE
+    const TickType_t now = xTaskGetTickCount();
+    if (s_pairing_retry_at != 0 &&
+        now - s_pairing_retry_at < pdMS_TO_TICKS(1000)) {
+        return;
+    }
+
+#if ESPNOW_L2_IS_HUB
+    uint8_t remotes[sizeof(s_allowed_remotes)];
+    size_t remote_count;
+    portENTER_CRITICAL(&s_peer_lock);
+    if (!s_pairing_dirty) {
+        portEXIT_CRITICAL(&s_peer_lock);
+        return;
+    }
+    remote_count = s_allowed_remote_count;
+    memcpy(remotes, s_allowed_remotes, remote_count * ESP_NOW_ETH_ALEN);
+    portEXIT_CRITICAL(&s_peer_lock);
+
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(ESPNOW_L2_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        if (remote_count == 0) {
+            err = nvs_erase_key(nvs, ESPNOW_L2_NVS_REMOTE_LIST);
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                err = ESP_OK;
+            }
+        } else {
+            err = nvs_set_blob(nvs, ESPNOW_L2_NVS_REMOTE_LIST, remotes,
+                               remote_count * ESP_NOW_ETH_ALEN);
+        }
+        if (err == ESP_OK) {
+            err = nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+    if (err == ESP_OK) {
+        portENTER_CRITICAL(&s_peer_lock);
+        if (remote_count == s_allowed_remote_count &&
+            memcmp(remotes, s_allowed_remotes, remote_count * ESP_NOW_ETH_ALEN) == 0) {
+            s_pairing_dirty = false;
+        }
+        portEXIT_CRITICAL(&s_peer_lock);
+    } else {
+        ESP_LOGE(TAG, "Could not save paired remote list: %s", esp_err_to_name(err));
+        s_pairing_retry_at = now;
+    }
+#elif ESPNOW_L2_IS_STAR_REMOTE
+    uint8_t hub_mac[ESP_NOW_ETH_ALEN];
+    portENTER_CRITICAL(&s_peer_lock);
+    const bool dirty = s_remote_pairing_dirty;
+    const bool paired = s_remote_paired;
+    const bool known = s_peer_known;
+    if (known) {
+        memcpy(hub_mac, s_peer_mac, sizeof(hub_mac));
+    }
+    portEXIT_CRITICAL(&s_peer_lock);
+    if (!dirty || !paired || !known) {
+        return;
+    }
+
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(ESPNOW_L2_NVS_NAMESPACE, NVS_READWRITE, &nvs);
+    if (err == ESP_OK) {
+        err = nvs_set_u8(nvs, ESPNOW_L2_NVS_REMOTE_PAIRED, 1);
+        if (err == ESP_OK) {
+            err = nvs_set_blob(nvs, ESPNOW_L2_NVS_HUB_MAC, hub_mac, sizeof(hub_mac));
+        }
+        if (err == ESP_OK) {
+            err = nvs_commit(nvs);
+        }
+        nvs_close(nvs);
+    }
+    if (err == ESP_OK) {
+        portENTER_CRITICAL(&s_peer_lock);
+        s_remote_pairing_dirty = false;
+        portEXIT_CRITICAL(&s_peer_lock);
+    } else {
+        ESP_LOGE(TAG, "Could not save paired hub: %s", esp_err_to_name(err));
+        s_pairing_retry_at = now;
+    }
+#endif
+#endif
+}
+
+static void refresh_hub_pairing_policy(void)
+{
+#if ESPNOW_L2_IS_HUB
+    const TickType_t now = xTaskGetTickCount();
+    if ((int32_t)(now - s_next_policy_check) < 0) {
+        return;
+    }
+    s_next_policy_check = now + pdMS_TO_TICKS(2000);
+
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(ESPNOW_L2_NVS_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return;
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not read pairing policy: %s", esp_err_to_name(err));
+        return;
+    }
+    uint8_t required = 0;
+    err = nvs_get_u8(nvs, ESPNOW_L2_NVS_PAIR_REQUIRED, &required);
+    nvs_close(nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return;
+    }
+    if (err != ESP_OK || required > 1) {
+        ESP_LOGE(TAG, "Invalid pairing policy in NVS");
+        return;
+    }
+    portENTER_CRITICAL(&s_peer_lock);
+    s_pairing_required = required != 0;
+    portEXIT_CRITICAL(&s_peer_lock);
+#endif
+}
+
+static esp_err_t initialize_pairing_io(void)
+{
+#if CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO >= 0
+#if CONFIG_ESPNOW_L2_PAIR_LED_GPIO >= 0
+    if (CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO == CONFIG_ESPNOW_L2_PAIR_LED_GPIO) {
+        ESP_LOGE(TAG, "Pairing button and LED cannot use the same GPIO");
+        return ESP_ERR_INVALID_ARG;
+    }
+#endif
+    gpio_config_t button_config = {
+        .pin_bit_mask = 1ULL << CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&button_config);
+    if (err != ESP_OK) {
+        return err;
+    }
+    s_pair_button_previous_level = gpio_get_level(CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO);
+#endif
+#if CONFIG_ESPNOW_L2_PAIR_LED_GPIO >= 0
+    gpio_config_t led_config = {
+        .pin_bit_mask = 1ULL << CONFIG_ESPNOW_L2_PAIR_LED_GPIO,
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&led_config);
+    if (err != ESP_OK) {
+        return err;
+    }
+    const int inactive_level = CONFIG_ESPNOW_L2_PAIR_LED_ACTIVE_LOW ? 1 : 0;
+    gpio_set_level(CONFIG_ESPNOW_L2_PAIR_LED_GPIO, inactive_level);
+#endif
+    return ESP_OK;
+}
+
+static esp_err_t validate_pairing_policy(void)
+{
+    if (s_pairing_required && CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO < 0) {
+        ESP_LOGE(TAG, "Button pairing requires a configured pairing button GPIO");
+        return ESP_ERR_INVALID_ARG;
+    }
+    return ESP_OK;
+}
+
+static void update_pairing_io(void)
+{
+    const TickType_t now = xTaskGetTickCount();
+#if CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO >= 0
+    const int button_level = gpio_get_level(CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO);
+    if (s_pair_button_previous_level != 0 && button_level == 0) {
+        portENTER_CRITICAL(&s_peer_lock);
+        s_pairing_window_open = true;
+        s_pairing_window_expiry =
+            now + pdMS_TO_TICKS(ESPNOW_L2_PAIR_WINDOW_MS);
+        portEXIT_CRITICAL(&s_peer_lock);
+        ESP_LOGI(TAG, "Pairing window open for 60 seconds");
+    }
+    s_pair_button_previous_level = button_level;
+#endif
+    bool window_closed = false;
+    portENTER_CRITICAL(&s_peer_lock);
+    if (s_pairing_window_open &&
+        (int32_t)(now - s_pairing_window_expiry) >= 0) {
+        s_pairing_window_open = false;
+        window_closed = true;
+    }
+    if (s_hub_pairing_open &&
+        now - s_hub_pairing_last_seen >
+            pdMS_TO_TICKS(ESPNOW_L2_PAIR_BEACON_TIMEOUT_MS)) {
+        s_hub_pairing_open = false;
+    }
+    const bool window_open = s_pairing_window_open;
+    const bool paired = s_remote_paired;
+    const bool peer_known = s_peer_known;
+    const bool any_authorized_remotes = s_allowed_remote_count != 0;
+    portEXIT_CRITICAL(&s_peer_lock);
+    if (window_closed) {
+        ESP_LOGI(TAG, "Pairing window closed");
+    }
+
+#if CONFIG_ESPNOW_L2_PAIR_LED_GPIO >= 0
+    bool led_on;
+    if (window_open) {
+        const bool blink_state =
+            ((now / pdMS_TO_TICKS(250)) & 1U) != 0;
+        led_on = blink_state;
+    } else if (ESPNOW_L2_IS_HUB) {
+        led_on = s_pairing_required ? any_authorized_remotes : true;
+    } else if (ESPNOW_L2_IS_STAR_REMOTE) {
+        led_on = s_pairing_required ? paired : peer_known;
+    } else {
+        led_on = false;
+    }
+    const int active_level = CONFIG_ESPNOW_L2_PAIR_LED_ACTIVE_LOW ? 0 : 1;
+    const int inactive_level = CONFIG_ESPNOW_L2_PAIR_LED_ACTIVE_LOW ? 1 : 0;
+    gpio_set_level(CONFIG_ESPNOW_L2_PAIR_LED_GPIO,
+                   led_on ? active_level : inactive_level);
+#endif
+}
+
 static void send_done_callback(const esp_now_send_info_t *tx_info,
                                esp_now_send_status_t status)
 {
@@ -235,9 +697,36 @@ static void send_hub_beacon(void)
     beacon[0] = 'E';
     beacon[1] = 'L';
     beacon[2] = 1;
+    beacon[3] = (pairing_window_is_open() ? 1U : 0U) |
+                (pairing_is_required() ? 2U : 0U);
     beacon[9] = ESPNOW_L2_HUB_BEACON;
     if (!send_fragment(beacon, sizeof(beacon))) {
         ESP_LOGD(TAG, "ESP-NOW hub beacon send failed");
+    }
+}
+
+static void send_pair_request(void)
+{
+    uint8_t request[ESPNOW_L2_HEADER_LEN] = { 0 };
+    request[0] = 'E';
+    request[1] = 'L';
+    request[2] = 1;
+    request[9] = ESPNOW_L2_PAIR_REQUEST;
+    if (!send_fragment(request, sizeof(request))) {
+        ESP_LOGD(TAG, "ESP-NOW pair request send failed");
+    }
+}
+
+static void send_pair_accept(const uint8_t destination[ESP_NOW_ETH_ALEN])
+{
+    uint8_t response[ESPNOW_L2_HEADER_LEN] = { 0 };
+    response[0] = 'E';
+    response[1] = 'L';
+    response[2] = 1;
+    memcpy(response + 3, destination, ESP_NOW_ETH_ALEN);
+    response[9] = ESPNOW_L2_PAIR_ACCEPT;
+    if (!send_fragment(response, sizeof(response))) {
+        ESP_LOGW(TAG, "ESP-NOW pair accept send failed");
     }
 }
 
@@ -247,35 +736,54 @@ static void ethernet_to_espnow_task(void *arg)
     espnow_l2_packet_t packet;
     uint8_t encoded[ESP_NOW_MAX_DATA_LEN_V2];
     TickType_t next_beacon = xTaskGetTickCount();
+    TickType_t next_pair_request = xTaskGetTickCount();
 
     while (true) {
-        TickType_t wait = portMAX_DELAY;
+        update_pairing_io();
+        persist_pairing_state();
+        refresh_hub_pairing_policy();
+        const TickType_t now = xTaskGetTickCount();
         if (ESPNOW_L2_IS_HUB) {
-            const TickType_t now = xTaskGetTickCount();
-            if (now >= next_beacon) {
+            if ((int32_t)(now - next_beacon) >= 0) {
                 send_hub_beacon();
                 next_beacon = xTaskGetTickCount() +
                               pdMS_TO_TICKS(ESPNOW_L2_BEACON_INTERVAL_MS);
-            } else {
-                wait = next_beacon - now;
             }
         }
-        if (xQueueReceive(s_tx_queue, &packet, wait) != pdTRUE) {
+#if ESPNOW_L2_IS_STAR_REMOTE
+        if (!remote_is_paired() &&
+            ((pairing_is_required()) ||
+             (pairing_window_is_open() && hub_pairing_is_open())) &&
+            (int32_t)(now - next_pair_request) >= 0) {
+            send_pair_request();
+            next_pair_request = xTaskGetTickCount() +
+                                pdMS_TO_TICKS(ESPNOW_L2_PAIR_REQUEST_INTERVAL_MS);
+        }
+#endif
+        if (s_control_queue != NULL) {
+            espnow_l2_control_t control;
+            if (xQueueReceive(s_control_queue, &control, 0) == pdTRUE) {
+                send_pair_accept(control.destination);
+            }
+        }
+
+        if (xQueueReceive(s_tx_queue, &packet, pdMS_TO_TICKS(50)) != pdTRUE) {
             continue;
         }
 
         if (ESPNOW_L2_IS_STAR_REMOTE) {
             uint8_t peer_mac[ESP_NOW_ETH_ALEN];
-            int waits = 0;
-            while (!copy_peer_mac(peer_mac) && waits < 50) {
-                vTaskDelay(pdMS_TO_TICKS(100));
-                waits++;
-            }
             if (!copy_peer_mac(peer_mac)) {
                 ESP_LOGW(TAG, "No ESP-NOW hub discovered; dropping Ethernet frame");
                 free(packet.buffer);
                 continue;
             }
+#if ESPNOW_L2_IS_STAR_REMOTE
+            if (pairing_is_required() && !remote_is_paired()) {
+                free(packet.buffer);
+                continue;
+            }
+#endif
         }
 
         const uint16_t sequence = s_tx_sequence++;
@@ -379,7 +887,10 @@ static espnow_l2_rx_context_t *find_rx_context(const uint8_t source[ESP_NOW_ETH_
 static bool accept_data_source(const uint8_t source[ESP_NOW_ETH_ALEN])
 {
 #if ESPNOW_L2_IS_HUB
-    (void)source;
+    if (pairing_is_required()) {
+        return remote_is_authorized(source);
+    }
+    authorize_remote(source);
     return true;
 #elif ESPNOW_L2_IS_STAR_REMOTE
     uint8_t peer[ESP_NOW_ETH_ALEN];
@@ -390,7 +901,10 @@ static bool accept_data_source(const uint8_t source[ESP_NOW_ETH_ALEN])
         }
         known = copy_peer_mac(peer);
     }
-    return known && memcmp(source, peer, ESP_NOW_ETH_ALEN) == 0;
+    if (!known || memcmp(source, peer, ESP_NOW_ETH_ALEN) != 0) {
+        return false;
+    }
+    return !pairing_is_required() || remote_is_paired();
 #else
     return s_broadcast_peer || memcmp(source, s_peer_mac, ESP_NOW_ETH_ALEN) == 0;
 #endif
@@ -411,8 +925,42 @@ static void receive_callback(const esp_now_recv_info_t *info,
 
     if (data[9] == ESPNOW_L2_HUB_BEACON) {
 #if ESPNOW_L2_IS_STAR_REMOTE
-        if (data_length == ESPNOW_L2_HEADER_LEN && s_broadcast_peer) {
-            learn_star_hub(info->src_addr);
+        if (data_length == ESPNOW_L2_HEADER_LEN) {
+            uint8_t peer[ESP_NOW_ETH_ALEN];
+            bool known = copy_peer_mac(peer);
+            if (!known && s_broadcast_peer) {
+                learn_star_hub(info->src_addr);
+                known = copy_peer_mac(peer);
+            }
+            if (known && memcmp(info->src_addr, peer, ESP_NOW_ETH_ALEN) == 0) {
+                portENTER_CRITICAL(&s_peer_lock);
+                s_hub_pairing_open = (data[3] & 1U) != 0;
+                s_pairing_required = (data[3] & 2U) != 0;
+                s_hub_pairing_last_seen = xTaskGetTickCount();
+                portEXIT_CRITICAL(&s_peer_lock);
+            }
+        }
+#endif
+        return;
+    }
+    if (data[9] == ESPNOW_L2_PAIR_REQUEST) {
+#if ESPNOW_L2_IS_HUB
+        if (data_length == ESPNOW_L2_HEADER_LEN &&
+            authorize_remote(info->src_addr) && s_control_queue != NULL) {
+            espnow_l2_control_t control;
+            memcpy(control.destination, info->src_addr, sizeof(control.destination));
+            if (xQueueSend(s_control_queue, &control, 0) != pdTRUE) {
+                ESP_LOGW(TAG, "Pairing response queue full");
+            }
+        }
+#endif
+        return;
+    }
+    if (data[9] == ESPNOW_L2_PAIR_ACCEPT) {
+#if ESPNOW_L2_IS_STAR_REMOTE
+        if (data_length == ESPNOW_L2_HEADER_LEN &&
+            memcmp(data + 3, s_local_mac, ESP_NOW_ETH_ALEN) == 0) {
+            mark_remote_paired(info->src_addr);
         }
 #endif
         return;
@@ -539,6 +1087,19 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
     s_broadcast_peer = (s_peer_mac[0] == 0xff && s_peer_mac[1] == 0xff &&
                         s_peer_mac[2] == 0xff && s_peer_mac[3] == 0xff &&
                         s_peer_mac[4] == 0xff && s_peer_mac[5] == 0xff);
+    esp_err_t err = initialize_pairing_io();
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = load_pairing_state();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not load pairing state: %s", esp_err_to_name(err));
+        return err;
+    }
+    err = validate_pairing_policy();
+    if (err != ESP_OK) {
+        return err;
+    }
 #if ESPNOW_L2_IS_HUB
     memcpy(s_tx_mac, s_peer_mac, sizeof(s_tx_mac));
     s_tx_broadcast_peer = true;
@@ -546,10 +1107,12 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
 #else
     memcpy(s_tx_mac, s_peer_mac, sizeof(s_tx_mac));
     s_tx_broadcast_peer = s_broadcast_peer && !ESPNOW_L2_IS_STAR_REMOTE;
-    s_peer_known = !s_broadcast_peer;
+    if (!s_peer_known) {
+        s_peer_known = !s_broadcast_peer;
+    }
 #endif
 
-    esp_err_t err = esp_wifi_set_channel(CONFIG_ESPNOW_L2_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    err = esp_wifi_set_channel(CONFIG_ESPNOW_L2_CHANNEL, WIFI_SECOND_CHAN_NONE);
     if (err != ESP_OK) {
         return err;
     }
@@ -572,7 +1135,8 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
 
     esp_now_peer_info_t peer = { 0 };
     const bool add_peer = ESPNOW_L2_IS_HUB ||
-                          !(ESPNOW_L2_IS_STAR_REMOTE && s_broadcast_peer);
+                          !(ESPNOW_L2_IS_STAR_REMOTE &&
+                            s_broadcast_peer && !s_peer_known);
     if (add_peer) {
         if (ESPNOW_L2_IS_HUB) {
             memset(peer.peer_addr, 0xff, sizeof(peer.peer_addr));
@@ -603,8 +1167,21 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
     s_tx_queue = xQueueCreate(ESPNOW_L2_QUEUE_LENGTH, sizeof(espnow_l2_packet_t));
     s_rx_queue = xQueueCreate(ESPNOW_L2_QUEUE_LENGTH, sizeof(espnow_l2_packet_t));
     s_send_done = xSemaphoreCreateBinary();
-    if (s_tx_queue == NULL || s_rx_queue == NULL || s_send_done == NULL) {
+    if (ESPNOW_L2_IS_HUB) {
+        s_control_queue = xQueueCreate(ESPNOW_L2_CONTROL_QUEUE_LENGTH,
+                                       sizeof(espnow_l2_control_t));
+    }
+    if (s_tx_queue == NULL || s_rx_queue == NULL || s_send_done == NULL ||
+        (ESPNOW_L2_IS_HUB && s_control_queue == NULL)) {
         err = ESP_ERR_NO_MEM;
+        goto init_failed;
+    }
+    err = esp_now_register_recv_cb(receive_callback);
+    if (err != ESP_OK) {
+        goto init_failed;
+    }
+    err = esp_now_register_send_cb(send_done_callback);
+    if (err != ESP_OK) {
         goto init_failed;
     }
     if (xTaskCreate(ethernet_to_espnow_task, "eth_espnow_tx", 4096, NULL,
@@ -617,14 +1194,6 @@ esp_err_t eth_espnow_l2_tunnel_init(esp_eth_handle_t eth_handle)
         vTaskDelete(s_tx_task);
         s_tx_task = NULL;
         err = ESP_ERR_NO_MEM;
-        goto init_failed;
-    }
-    err = esp_now_register_recv_cb(receive_callback);
-    if (err != ESP_OK) {
-        goto init_failed;
-    }
-    err = esp_now_register_send_cb(send_done_callback);
-    if (err != ESP_OK) {
         goto init_failed;
     }
 
@@ -665,6 +1234,10 @@ init_failed:
     if (s_send_done != NULL) {
         vSemaphoreDelete(s_send_done);
         s_send_done = NULL;
+    }
+    if (s_control_queue != NULL) {
+        vQueueDelete(s_control_queue);
+        s_control_queue = NULL;
     }
     esp_now_unregister_send_cb();
     esp_now_unregister_recv_cb();

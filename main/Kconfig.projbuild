@@ -44,6 +44,14 @@ menu "Ethernet Downlink"
             Hub role for a star topology. The hub accepts frames from multiple
             remote nodes and broadcasts Ethernet-side frames to all remotes.
 
+    config ESPNOW_L2_HUB_WEB_UI
+        bool "Enable hub web UI on the Ethernet LAN"
+        default y
+        depends on ESPNOW_L2_HUB
+        help
+            Give the hub an Ethernet DHCP-client address and expose its web UI
+            on the central LAN, including the open/pairing access policy.
+
     config ESPNOW_L2_STAR_REMOTE
         bool "ESP-NOW Layer 2 star remote"
         default n
@@ -51,6 +59,35 @@ menu "Ethernet Downlink"
         help
             Remote role for a star topology. With a broadcast peer MAC, it
             discovers the hub from its ESP-NOW beacons.
+
+    config ESPNOW_L2_PAIRING_REQUIRED
+        bool "Require button pairing for ESP-NOW remotes"
+        default n
+        depends on ESPNOW_L2_HUB || ESPNOW_L2_STAR_REMOTE
+        help
+            Reject unpaired remotes. Pair by pressing the pairing button on
+            both the hub and new remote within the pairing window. The hub's
+            paired remote list is stored in NVS.
+
+    config ESPNOW_L2_PAIR_BUTTON_GPIO
+        int "Pairing button GPIO (active low, -1 to disable)"
+        default -1
+        range -1 48
+        depends on ESPNOW_L2_HUB || ESPNOW_L2_STAR_REMOTE
+        help
+            Connect a momentary button between this GPIO and ground. A press
+            opens a 60-second pairing window.
+
+    config ESPNOW_L2_PAIR_LED_GPIO
+        int "Pairing status LED GPIO (-1 to disable)"
+        default -1
+        range -1 48
+        depends on ESPNOW_L2_HUB || ESPNOW_L2_STAR_REMOTE
+
+    config ESPNOW_L2_PAIR_LED_ACTIVE_LOW
+        bool "Pairing LED is active low"
+        default n
+        depends on ESPNOW_L2_PAIR_LED_GPIO >= 0
 
     config ESPNOW_L2_CHANNEL
         int "ESP-NOW channel"

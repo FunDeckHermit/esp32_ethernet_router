@@ -22,6 +22,7 @@
 #include <esp_timer.h>
 #include <sys/param.h>
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "esp_netif.h"
 //#include "esp_eth.h"
 //#include "protocol_examples_common.h"
@@ -1098,6 +1099,10 @@ static esp_err_t index_get_handler(httpd_req_t *req)
 
     /* Navigation buttons */
     SEND_CHUNK(req, INDEX_CHUNK_BUTTONS_OPEN, HTTPD_RESP_USE_STRLEN);
+#if CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI
+    SEND_CHUNK(req, "<a href='/espnow' class='nav-button'>ESP-NOW Access</a>",
+               HTTPD_RESP_USE_STRLEN);
+#endif
     if (eth_dhcps_enabled || eth_nat_enabled) {
         SEND_CHUNK(req, "<a href='/mappings' class='nav-button'>🔀 Mappings</a>", HTTPD_RESP_USE_STRLEN);
     }
@@ -3197,6 +3202,171 @@ static httpd_uri_t monitoringp = {
     .handler = monitoring_get_handler,
 };
 
+#if CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI
+#define ESPNOW_POLICY_NAMESPACE "espnow_l2"
+#define ESPNOW_POLICY_KEY "require_pair"
+#define ESPNOW_REMOTE_LIST_KEY "remote_macs"
+#define ESPNOW_POLICY_MAC_LEN 6
+
+static esp_err_t read_espnow_policy(uint8_t *policy, size_t *paired_count)
+{
+    *policy = CONFIG_ESPNOW_L2_PAIRING_REQUIRED ? 1 : 0;
+    *paired_count = 0;
+    nvs_handle_t nvs;
+    esp_err_t err = nvs_open(ESPNOW_POLICY_NAMESPACE, NVS_READONLY, &nvs);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ESP_OK;
+    }
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    uint8_t stored_policy = *policy;
+    err = nvs_get_u8(nvs, ESPNOW_POLICY_KEY, &stored_policy);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        err = ESP_OK;
+    } else if (err == ESP_OK && stored_policy <= 1) {
+        *policy = stored_policy;
+    } else if (err == ESP_OK) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
+
+    size_t list_length = 0;
+    if (err == ESP_OK) {
+        esp_err_t list_err = nvs_get_blob(nvs, ESPNOW_REMOTE_LIST_KEY, NULL, &list_length);
+        if (list_err == ESP_ERR_NVS_NOT_FOUND) {
+            list_err = ESP_OK;
+        } else if (list_err == ESP_OK && list_length % ESPNOW_POLICY_MAC_LEN == 0) {
+            *paired_count = list_length / ESPNOW_POLICY_MAC_LEN;
+        } else if (list_err == ESP_OK) {
+            list_err = ESP_ERR_INVALID_SIZE;
+        }
+        err = list_err;
+    }
+    nvs_close(nvs);
+    return err;
+}
+
+static esp_err_t espnow_policy_handler(httpd_req_t *req)
+{
+    if (is_web_password_set() && !is_authenticated(req)) {
+        httpd_resp_set_status(req, "303 See Other");
+        httpd_resp_set_hdr(req, "Location", "/?auth_required=1");
+        httpd_resp_send(req, NULL, 0);
+        return ESP_OK;
+    }
+
+    if (req->method == HTTP_POST) {
+        if (req->content_len == 0 || req->content_len >= 64) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid pairing policy form");
+            return ESP_ERR_INVALID_ARG;
+        }
+        char body[64];
+        const int received = httpd_req_recv(req, body, req->content_len);
+        if (received != (int)req->content_len) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete form body");
+            return ESP_FAIL;
+        }
+        body[received] = '\0';
+        char policy_value[16];
+        if (httpd_query_key_value(body, "policy", policy_value,
+                                  sizeof(policy_value)) != ESP_OK ||
+            (strcmp(policy_value, "open") != 0 &&
+             strcmp(policy_value, "pair") != 0)) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Unknown pairing policy");
+            return ESP_ERR_INVALID_ARG;
+        }
+        if (strcmp(policy_value, "pair") == 0 &&
+            CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO < 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                "Pairing button GPIO is not configured");
+            return ESP_ERR_INVALID_ARG;
+        }
+
+        nvs_handle_t nvs;
+        esp_err_t err = nvs_open(ESPNOW_POLICY_NAMESPACE, NVS_READWRITE, &nvs);
+        if (err == ESP_OK) {
+            err = nvs_set_u8(nvs, ESPNOW_POLICY_KEY,
+                             strcmp(policy_value, "pair") == 0 ? 1 : 0);
+            if (err == ESP_OK) {
+                err = nvs_commit(nvs);
+            }
+            nvs_close(nvs);
+        }
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Could not save ESP-NOW access policy: %s",
+                     esp_err_to_name(err));
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                                "Could not save pairing policy");
+            return err;
+        }
+        httpd_resp_set_status(req, "303 See Other");
+        httpd_resp_set_hdr(req, "Location", "/espnow");
+        httpd_resp_send(req, NULL, 0);
+        return ESP_OK;
+    }
+
+    uint8_t policy;
+    size_t paired_count;
+    esp_err_t err = read_espnow_policy(&policy, &paired_count);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Could not read ESP-NOW access policy: %s",
+                 esp_err_to_name(err));
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                            "Could not read pairing policy");
+        return err;
+    }
+
+    httpd_resp_set_type(req, "text/html");
+    SEND_CHUNK(req, "<!doctype html><html><head><meta charset='utf-8'>"
+                    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                    "<title>ESP-NOW Access</title></head><body style='font:16px sans-serif;"
+                    "max-width:760px;margin:2rem auto;padding:0 1rem;background:#111;color:#eee'>"
+                    "<h1>ESP-NOW remote access</h1>"
+                    "<p>Choose whether this hub accepts any remote or requires button pairing.</p>"
+                    "<form method='post' action='/espnow'>",
+               HTTPD_RESP_USE_STRLEN);
+    SEND_CHUNK(req, policy == 0
+                    ? "<label><input type='radio' name='policy' value='open' checked> Open to all</label><br>"
+                    : "<label><input type='radio' name='policy' value='open'> Open to all</label><br>",
+               HTTPD_RESP_USE_STRLEN);
+    if (CONFIG_ESPNOW_L2_PAIR_BUTTON_GPIO >= 0) {
+        SEND_CHUNK(req, policy != 0
+                        ? "<label><input type='radio' name='policy' value='pair' checked> Require button pairing</label><br>"
+                        : "<label><input type='radio' name='policy' value='pair'> Require button pairing</label><br>",
+                   HTTPD_RESP_USE_STRLEN);
+    } else {
+        SEND_CHUNK(req, "<label><input type='radio' disabled> Button pairing unavailable "
+                        "(no pairing button GPIO configured)</label><br>",
+                   HTTPD_RESP_USE_STRLEN);
+    }
+    SEND_CHUNK(req, "<button type='submit'>Save policy</button></form>",
+               HTTPD_RESP_USE_STRLEN);
+    char status[256];
+    snprintf(status, sizeof(status),
+             "<p>Remembered remotes: %u of 16</p>"
+             "<p>Pairing uses the configured active-low button on the hub and new remote. "
+             "Press both within 60 seconds; the pairing LED blinks while the window is open. "
+             "After pairing, the LED stays on. This is MAC allow-listing, not cryptographic "
+             "authentication.</p><p><a href='/'>Back</a></p></body></html>",
+             (unsigned)paired_count);
+    SEND_CHUNK(req, status, HTTPD_RESP_USE_STRLEN);
+    return httpd_resp_sendstr_chunk(req, NULL);
+}
+
+static const httpd_uri_t espnow_policy_uri = {
+    .uri = "/espnow",
+    .method = HTTP_GET,
+    .handler = espnow_policy_handler,
+};
+
+static const httpd_uri_t espnow_policy_post_uri = {
+    .uri = "/espnow",
+    .method = HTTP_POST,
+    .handler = espnow_policy_handler,
+};
+#endif
+
 static esp_err_t captive_redirect_handler(httpd_req_t *req, httpd_err_code_t err);
 
 httpd_handle_t start_webserver(uint16_t port)
@@ -3244,6 +3414,10 @@ httpd_handle_t start_webserver(uint16_t port)
         httpd_register_uri_handler(server, &scanp);
         httpd_register_uri_handler(server, &vpnp);
         httpd_register_uri_handler(server, &monitoringp);
+#if CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI
+        httpd_register_uri_handler(server, &espnow_policy_uri);
+        httpd_register_uri_handler(server, &espnow_policy_post_uri);
+#endif
         /* setup page removed — config page handles all settings */
         httpd_register_uri_handler(server, &favicon_uri);
         httpd_register_uri_handler(server, &config_exportp);
@@ -3252,11 +3426,13 @@ httpd_handle_t start_webserver(uint16_t port)
         httpd_register_uri_handler(server, &ota_uploadp);
 
         // Start captive portal DNS only when no upstream WiFi is configured
+#if !(CONFIG_ESPNOW_L2_HUB && CONFIG_ESPNOW_L2_HUB_WEB_UI)
         if (ssid == NULL || strlen(ssid) == 0) {
             ESP_LOGI(TAG, "No STA configured, starting captive portal DNS");
             httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, captive_redirect_handler);
             web_server_start_captive_dns();
         }
+#endif
 
         return server;
     }
